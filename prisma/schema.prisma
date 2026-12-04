@@ -1,0 +1,505 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  EMPLOYEE
+  MAIN_TRAINER
+  TRAINER
+  STUDENT
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  PENDING
+}
+
+enum ClassProvider {
+  ZOOM
+  INTERNAL
+}
+
+enum BatchStatus {
+  ACTIVE
+  UPCOMING
+  COMPLETED
+  INACTIVE
+}
+
+enum ScheduledClassStatus {
+  SCHEDULED
+  LIVE
+  COMPLETED
+  CANCELLED
+}
+
+enum SessionStatus {
+  SUBMITTED
+  VERIFIED
+}
+
+enum NoticeAudience {
+  ALL_STUDENTS
+  TRACK
+  BATCH
+}
+
+enum NoticePriority {
+  NORMAL
+  IMPORTANT
+}
+
+enum MaterialKind {
+  FILE
+  LINK
+}
+
+enum NotificationType {
+  SESSION_ADDED
+  SESSION_EDITED
+  SESSION_VERIFIED
+  EMPLOYEE_ADDED
+  EMPLOYEE_UPDATED
+  EMPLOYEE_DELETED
+  EMPLOYEE_RESTORED
+  STUDENT_ADDED
+  STUDENT_IMPORTED
+  STUDENT_UPDATED
+  STUDENT_DELETED
+  STUDENT_RESTORED
+  BATCH_CREATED
+  BATCH_UPDATED
+  BATCH_DELETED
+  CLASS_SCHEDULED
+  CLASS_CANCELLED
+  CLASS_RESCHEDULED
+  CLASS_REMINDER_30MIN
+  CLASS_REMINDER_5MIN
+  CLASS_REMINDER_START
+  NOTICE_POSTED
+  NOTICE_EDITED
+  MATERIAL_UPLOADED
+  PROFILE_COMPLETED
+  SETTINGS_UPDATED
+  PORTAL_SETTINGS_UPDATED
+  SYSTEM
+}
+
+model PortalSetting {
+  id                     String   @id @default("singleton")
+  allowParallelClasses   Boolean  @default(false)
+  studentsCanSeeJoinLink Boolean  @default(false)
+  updatedAt              DateTime @updatedAt
+}
+
+model Track {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  slug        String   @unique
+  description String?  @db.Text
+  isDemo      Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  userTracks  UserTrack[]
+  courses     Course[]
+  students    StudentProfile[]
+  notices     Notice[]
+  materials   StudyMaterial[]
+}
+
+model User {
+  id                   String     @id @default(cuid())
+  name                 String
+  email                String     @unique
+  passwordHash         String?
+  role                 Role       @default(TRAINER)
+  designation          String?
+  status               UserStatus @default(PENDING)
+  isDemo               Boolean    @default(false)
+  tokenVersion         Int        @default(0)
+  failedLoginAttempts  Int        @default(0)
+  lockedUntil          DateTime?
+  settings             Json?
+  setPasswordToken     String?    @unique
+  setPasswordExpires   DateTime?
+  resetPasswordToken   String?    @unique
+  resetPasswordExpires DateTime?
+  deletedAt            DateTime?
+  deletedById          String?
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @updatedAt
+
+  deletedBy        User?                 @relation("UserDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull)
+  deletedUsers     User[]                @relation("UserDeletedBy")
+  tracks           UserTrack[]
+  profile          EmployeeProfile?
+  studentProfile   StudentProfile?
+  assignedBatches  Batch[]               @relation("BatchTrainer")
+  batchHistory     BatchTrainerHistory[]
+  sessions         Session[]             @relation("SessionTrainer")
+  verifiedSessions Session[]             @relation("SessionVerifier")
+  cancelledClasses ScheduledClass[]      @relation("ScheduledClassCanceller")
+  notices          Notice[]              @relation("NoticeCreator")
+  materials        StudyMaterial[]       @relation("MaterialUploader")
+  notifications    Notification[]
+  auditLogs        AuditLog[]
+
+  @@index([role, deletedAt])
+  @@index([deletedAt])
+  @@index([isDemo])
+}
+
+model UserTrack {
+  id        String   @id @default(cuid())
+  userId    String
+  trackId   String
+  createdAt DateTime @default(now())
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  track Track @relation(fields: [trackId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, trackId])
+  @@index([trackId])
+  @@index([userId])
+}
+
+model EmployeeProfile {
+  id               String   @id @default(cuid())
+  userId           String   @unique
+  phone            String?
+  address          String?  @db.Text
+  qualification    String?
+  skills           String?  @db.Text
+  bio              String?  @db.Text
+  workingElsewhere String?
+  emergencyContact String?
+  photoUrl         String?
+  documents        Json?
+  joiningDate      DateTime @default(now())
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model StudentProfile {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  phone     String?
+  college   String?
+  trackId   String?
+  batchId   String?
+  photoUrl  String?
+  isDemo    Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  track Track? @relation(fields: [trackId], references: [id], onDelete: SetNull)
+  batch Batch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
+
+  @@index([trackId])
+  @@index([batchId])
+}
+
+model Course {
+  id            String   @id @default(cuid())
+  trackId       String
+  title         String   @unique
+  shortName     String
+  description   String?  @db.Text
+  durationHours Int      @default(2)
+  isDemo        Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  track   Track    @relation(fields: [trackId], references: [id], onDelete: Restrict)
+  modules Module[]
+  batches Batch[]
+
+  @@index([trackId])
+}
+
+model Module {
+  id       String  @id @default(cuid())
+  courseId String
+  title    String
+  order    Int     @default(1)
+  isDemo   Boolean @default(false)
+
+  course Course  @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  topics Topic[]
+
+  @@index([courseId, order])
+}
+
+model Topic {
+  id              String  @id @default(cuid())
+  moduleId        String
+  title           String
+  durationMinutes Int     @default(20)
+  order           Int     @default(1)
+  isDemo          Boolean @default(false)
+
+  module           Module               @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+  sessions         Session[]
+  scheduledClasses ScheduledClass[]
+  batchProgress    BatchTopicProgress[]
+
+  @@index([moduleId, order])
+}
+
+model Batch {
+  id            String        @id @default(cuid())
+  courseId      String
+  trainerId     String?
+  name          String
+  provider      ClassProvider @default(ZOOM)
+  classLink     String?       @db.Text
+  studentsCount Int           @default(0)
+  startDate     DateTime
+  endDate       DateTime?
+  status        BatchStatus   @default(ACTIVE)
+  isDemo        Boolean       @default(false)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  course           Course                @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  trainer          User?                 @relation("BatchTrainer", fields: [trainerId], references: [id], onDelete: SetNull)
+  schedules        BatchSchedule[]
+  scheduledClasses ScheduledClass[]
+  trainerHistory   BatchTrainerHistory[]
+  students         StudentProfile[]
+  sessions         Session[]
+  topicProgress    BatchTopicProgress[]
+  notices          Notice[]
+  materials        StudyMaterial[]
+
+  @@index([trainerId])
+  @@index([courseId])
+  @@index([status])
+}
+
+model BatchTrainerHistory {
+  id           String    @id @default(cuid())
+  batchId      String
+  trainerId    String
+  assignedAt   DateTime  @default(now())
+  unassignedAt DateTime?
+
+  batch   Batch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  trainer User  @relation(fields: [trainerId], references: [id], onDelete: Cascade)
+
+  @@index([trainerId])
+  @@index([batchId])
+}
+
+model BatchSchedule {
+  id        String @id @default(cuid())
+  batchId   String
+  dayOfWeek Int    // 0 = Sunday .. 6 = Saturday (IST)
+  startTime String // "17:30" (IST 24-hour HH:mm)
+  endTime   String // "19:30" (IST 24-hour HH:mm)
+
+  batch Batch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+
+  @@index([batchId])
+}
+
+model ScheduledClass {
+  id                String               @id @default(cuid())
+  batchId           String
+  topicId           String?
+  date              DateTime             // Normalized IST calendar day in UTC
+  startAt           DateTime
+  endAt             DateTime
+  status            ScheduledClassStatus @default(SCHEDULED)
+  cancelReason      String?              @db.Text
+  cancelledById     String?
+  cancelledAt       DateTime?
+  reminder30minSent Boolean              @default(false)
+  reminder5minSent  Boolean              @default(false)
+  reminderStartSent Boolean              @default(false)
+  isDemo            Boolean              @default(false)
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+
+  batch       Batch     @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  topic       Topic?    @relation(fields: [topicId], references: [id], onDelete: SetNull)
+  cancelledBy User?     @relation("ScheduledClassCanceller", fields: [cancelledById], references: [id], onDelete: SetNull)
+  sessions    Session[]
+
+  @@index([startAt, endAt, status])
+  @@index([batchId, date])
+  @@index([status, startAt])
+}
+
+model Session {
+  id               String        @id @default(cuid())
+  batchId          String
+  trainerId        String
+  scheduledClassId String?
+  date             DateTime      // Normalized IST calendar day stored in UTC
+  studentsPresent  Int
+  topicId          String
+  notes            String?       @db.Text
+  status           SessionStatus @default(SUBMITTED)
+  verifiedById     String?
+  verifiedAt       DateTime?
+  isDemo           Boolean       @default(false)
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  batch          Batch                @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  trainer        User                 @relation("SessionTrainer", fields: [trainerId], references: [id], onDelete: Cascade)
+  verifiedBy     User?                @relation("SessionVerifier", fields: [verifiedById], references: [id], onDelete: SetNull)
+  topic          Topic                @relation(fields: [topicId], references: [id], onDelete: Restrict)
+  scheduledClass ScheduledClass?      @relation(fields: [scheduledClassId], references: [id], onDelete: SetNull)
+  screenshots    SessionScreenshot[]
+  topicProgress  BatchTopicProgress[]
+
+  @@unique([batchId, date])
+  @@index([trainerId])
+  @@index([date])
+  @@index([scheduledClassId])
+}
+
+model SessionScreenshot {
+  id           String   @id @default(cuid())
+  sessionId    String
+  url          String   @db.Text
+  publicId     String?
+  originalName String?
+  createdAt    DateTime @default(now())
+
+  session Session @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId])
+}
+
+model BatchTopicProgress {
+  id        String   @id @default(cuid())
+  batchId   String
+  topicId   String
+  coveredOn DateTime @default(now())
+  sessionId String?
+
+  batch   Batch    @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  topic   Topic    @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  session Session? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+
+  @@unique([batchId, topicId])
+  @@index([batchId])
+}
+
+model Notice {
+  id             String         @id @default(cuid())
+  title          String
+  message        String         @db.Text
+  audience       NoticeAudience @default(ALL_STUDENTS)
+  trackId        String?
+  batchId        String?
+  priority       NoticePriority @default(NORMAL)
+  pinned         Boolean        @default(false)
+  expiresAt      DateTime?
+  attachmentUrl  String?        @db.Text
+  attachmentName String?
+  createdById    String
+  deletedAt      DateTime?
+  isDemo         Boolean        @default(false)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  track     Track? @relation(fields: [trackId], references: [id], onDelete: SetNull)
+  batch     Batch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  createdBy User   @relation("NoticeCreator", fields: [createdById], references: [id], onDelete: Cascade)
+
+  @@index([audience, trackId, batchId])
+  @@index([pinned, createdAt])
+  @@index([deletedAt])
+}
+
+model StudyMaterial {
+  id           String       @id @default(cuid())
+  title        String
+  description  String?      @db.Text
+  kind         MaterialKind @default(FILE)
+  fileUrl      String?      @db.Text
+  externalUrl  String?      @db.Text
+  originalName String?
+  mimeType     String?
+  fileSize     Int?
+  trackId      String?
+  batchId      String?
+  uploadedById String
+  deletedAt    DateTime?
+  isDemo       Boolean      @default(false)
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  track      Track? @relation(fields: [trackId], references: [id], onDelete: SetNull)
+  batch      Batch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  uploadedBy User   @relation("MaterialUploader", fields: [uploadedById], references: [id], onDelete: Cascade)
+
+  @@index([trackId, batchId, createdAt])
+  @@index([deletedAt])
+}
+
+model Notification {
+  id        String           @id @default(cuid())
+  userId    String
+  type      NotificationType @default(SYSTEM)
+  title     String
+  message   String           @db.Text
+  link      String?
+  metadata  Json?
+  readAt    DateTime?
+  isDemo    Boolean          @default(false)
+  createdAt DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  action    String
+  entity    String
+  entityId  String?
+  details   Json?
+  isDemo    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([entity, entityId])
+}
+
+model ScheduleSlotLock {
+  id               String   @id @default(cuid())
+  slotKey          String   @unique
+  scheduledClassId String?
+  createdAt        DateTime @default(now())
+}
+
+model EmailDispatchLog {
+  id        String   @id @default(cuid())
+  dateKey   String
+  recipient String
+  subject   String
+  status    String   @default("SENT") // SENT | PREVIEW | SKIPPED_CAP | FAILED
+  createdAt DateTime @default(now())
+
+  @@index([dateKey])
+}
