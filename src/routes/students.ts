@@ -129,10 +129,10 @@ router.get(
 
       if (search) {
         where.OR = [
-          { name: { contains: search } },
-          { email: { contains: search } },
-          { studentProfile: { is: { college: { contains: search } } } },
-          { studentProfile: { is: { phone: { contains: search } } } },
+          { name: { contains: search, mode: 'insensitive' } },
+          { email: { contains: search, mode: 'insensitive' } },
+          { studentProfile: { is: { college: { contains: search, mode: 'insensitive' } } } },
+          { studentProfile: { is: { phone: { contains: search, mode: 'insensitive' } } } },
         ];
       }
 

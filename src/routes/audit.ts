@@ -23,10 +23,10 @@ router.get('/', async (req, res, next) => {
     if (userId && userId !== 'all') where.userId = userId;
     if (search) {
       where.OR = [
-        { action: { contains: search } },
-        { entity: { contains: search } },
-        { user: { name: { contains: search } } },
-        { user: { email: { contains: search } } },
+        { action: { contains: search, mode: 'insensitive' } },
+        { entity: { contains: search, mode: 'insensitive' } },
+        { user: { name: { contains: search, mode: 'insensitive' } } },
+        { user: { email: { contains: search, mode: 'insensitive' } } },
       ];
     }
 

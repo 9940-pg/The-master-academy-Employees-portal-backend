@@ -672,7 +672,10 @@ router.get('/search', async (req, res, next) => {
           ? prisma.batch.findMany({
               where: {
                 id: req.user!.studentBatchId,
-                OR: [{ name: { contains: q } }, { course: { title: { contains: q } } }],
+                OR: [
+                  { name: { contains: q, mode: 'insensitive' } },
+                  { course: { title: { contains: q, mode: 'insensitive' } } },
+                ],
               },
               select: {
                 id: true,
@@ -687,7 +690,10 @@ router.get('/search', async (req, res, next) => {
           ? prisma.topic.findMany({
               where: {
                 module: { course: { trackId: req.user!.studentTrackId } },
-                OR: [{ title: { contains: q } }, { module: { title: { contains: q } } }],
+                OR: [
+                  { title: { contains: q, mode: 'insensitive' } },
+                  { module: { title: { contains: q, mode: 'insensitive' } } },
+                ],
               },
               select: {
                 id: true,
@@ -733,7 +739,11 @@ router.get('/search', async (req, res, next) => {
             ? { in: [Role.ADMIN, Role.EMPLOYEE, Role.MAIN_TRAINER, Role.TRAINER] }
             : { in: [Role.MAIN_TRAINER, Role.TRAINER] },
           ...(isTrainer ? { tracks: { some: { trackId: { in: req.user!.trackIds } } } } : {}),
-          OR: [{ name: { contains: q } }, { email: { contains: q } }, { designation: { contains: q } }],
+          OR: [
+            { name: { contains: q, mode: 'insensitive' } },
+            { email: { contains: q, mode: 'insensitive' } },
+            { designation: { contains: q, mode: 'insensitive' } },
+          ],
         },
         select: {
           id: true,
@@ -751,7 +761,10 @@ router.get('/search', async (req, res, next) => {
           deletedAt: null,
           role: Role.STUDENT,
           ...(isTrainer ? { studentProfile: { is: { trackId: { in: req.user!.trackIds } } } } : {}),
-          OR: [{ name: { contains: q } }, { email: { contains: q } }],
+          OR: [
+            { name: { contains: q, mode: 'insensitive' } },
+            { email: { contains: q, mode: 'insensitive' } },
+          ],
         },
         select: {
           id: true,
@@ -770,9 +783,9 @@ router.get('/search', async (req, res, next) => {
         where: {
           course: trackFilter,
           OR: [
-            { name: { contains: q } },
-            { course: { title: { contains: q } } },
-            { trainer: { name: { contains: q } } },
+            { name: { contains: q, mode: 'insensitive' } },
+            { course: { title: { contains: q, mode: 'insensitive' } } },
+            { trainer: { name: { contains: q, mode: 'insensitive' } } },
           ],
         },
         select: {
@@ -788,9 +801,9 @@ router.get('/search', async (req, res, next) => {
           batch: { course: trackFilter },
           ...(role === Role.TRAINER ? { trainerId: req.user!.id } : {}),
           OR: [
-            { batch: { name: { contains: q } } },
-            { topic: { title: { contains: q } } },
-            { trainer: { name: { contains: q } } },
+            { batch: { name: { contains: q, mode: 'insensitive' } } },
+            { topic: { title: { contains: q, mode: 'insensitive' } } },
+            { trainer: { name: { contains: q, mode: 'insensitive' } } },
           ],
         },
         select: {
@@ -808,9 +821,9 @@ router.get('/search', async (req, res, next) => {
         where: {
           module: { course: trackFilter },
           OR: [
-            { title: { contains: q } },
-            { module: { title: { contains: q } } },
-            { module: { course: { title: { contains: q } } } },
+            { title: { contains: q, mode: 'insensitive' } },
+            { module: { title: { contains: q, mode: 'insensitive' } } },
+            { module: { course: { title: { contains: q, mode: 'insensitive' } } } },
           ],
         },
         select: {

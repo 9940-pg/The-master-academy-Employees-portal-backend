@@ -90,9 +90,9 @@ router.get(
 
       if (search) {
         where.OR = [
-          { name: { contains: search } },
-          { email: { contains: search } },
-          { designation: { contains: search } },
+          { name: { contains: search, mode: 'insensitive' } },
+          { email: { contains: search, mode: 'insensitive' } },
+          { designation: { contains: search, mode: 'insensitive' } },
         ];
       }
 

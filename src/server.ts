@@ -4,7 +4,7 @@ import { createApp } from './app.js';
 import { initSocket } from './services/socket.js';
 import { startReminderCron } from './services/cron.js';
 import { assertStorageReadyForProd } from './services/storage.js';
-import { prisma } from './lib/prisma.js';
+import { closeDbConnections } from './lib/prisma.js';
 import { logger } from './utils/logger.js';
 
 process.setMaxListeners(20);
@@ -27,11 +27,11 @@ async function shutdown(signal: string) {
   logger.info({ signal }, 'Graceful shutdown initiated');
   cronTask.stop();
   server.close(async () => {
-    await prisma.$disconnect();
+    await closeDbConnections();
     process.exit(0);
   });
   setTimeout(async () => {
-    await prisma.$disconnect().catch(() => {});
+    await closeDbConnections().catch(() => {});
     process.exit(0);
   }, 5000).unref();
 }

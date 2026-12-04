@@ -20,7 +20,7 @@ import adminRoutes from './routes/admin.js';
 import settingsRoutes from './routes/settings.js';
 import auditRoutes from './routes/audit.js';
 import { AppError, errorHandler } from './utils/errors.js';
-import { prisma } from './lib/prisma.js';
+import { verifyPostgresConnection } from './lib/prisma.js';
 import { getAllowedOrigins, isOriginAllowed } from './services/socket.js';
 import { runCronTick } from './services/cron.js';
 
@@ -52,10 +52,10 @@ export function createApp() {
 
   app.get('/api/health', async (_req, res) => {
     try {
-      await prisma.$queryRaw`SELECT 1`;
-      return res.json({ status: 'ok', timezone: 'Asia/Kolkata', db: 'connected' });
+      await verifyPostgresConnection();
+      return res.json({ status: 'ok', timezone: 'Asia/Kolkata', db: 'connected', engine: 'postgresql' });
     } catch {
-      return res.status(503).json({ status: 'waking', timezone: 'Asia/Kolkata', db: 'connecting' });
+      return res.status(503).json({ status: 'waking', timezone: 'Asia/Kolkata', db: 'connecting', engine: 'postgresql' });
     }
   });
 

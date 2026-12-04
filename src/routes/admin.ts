@@ -32,9 +32,7 @@ router.get('/usage', async (_req, res, next) => {
     let dbSizeMb: number | null = null;
     try {
       const rows = await prisma.$queryRaw<Array<{ mb: number | string | null }>>`
-        SELECT ROUND(SUM(data_length + index_length) / 1024 / 1024, 2) AS mb
-        FROM information_schema.tables
-        WHERE table_schema = DATABASE()
+        SELECT ROUND(pg_database_size(current_database())::numeric / 1024 / 1024, 2) AS mb
       `;
       if (rows?.[0]?.mb !== undefined && rows[0].mb !== null) {
         dbSizeMb = Number(rows[0].mb);

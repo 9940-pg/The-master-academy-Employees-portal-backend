@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import mysql from 'mysql2/promise';
+import { Client } from 'pg';
 
 async function ensureDatabase() {
   const urlStr = process.env.DATABASE_URL;
@@ -9,25 +9,37 @@ async function ensureDatabase() {
   const url = new URL(urlStr);
   const dbName = url.pathname.replace(/^\//, '');
   if (!dbName) {
-    throw new Error('DATABASE_URL must specify a database name (e.g. /master_academy)');
+    throw new Error('DATABASE_URL must specify a database name (e.g. /master_academy_portal)');
   }
 
-  const conn = await mysql.createConnection({
+  const useSsl =
+    process.env.DB_SSL === 'true' ||
+    url.hostname.endsWith('.render.com') ||
+    url.searchParams.get('sslmode') === 'require';
+
+  const client = new Client({
     host: url.hostname || '127.0.0.1',
-    port: Number(url.port || 3306),
-    user: decodeURIComponent(url.username || 'root'),
+    port: Number(url.port || 5432),
+    user: decodeURIComponent(url.username || 'postgres'),
     password: decodeURIComponent(url.password || ''),
+    database: 'postgres',
+    ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
   });
 
-  await conn.query(
-    `CREATE DATABASE IF NOT EXISTS \`${dbName.replace(/`/g, '')}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`,
-  );
-  await conn.end();
-  console.log(`Database "${dbName}" is ready (utf8mb4_unicode_ci).`);
+  await client.connect();
+  try {
+    const existsRes = await client.query('SELECT 1 FROM pg_database WHERE datname = $1', [dbName]);
+    if (existsRes.rowCount === 0) {
+      const safeName = dbName.replace(/"/g, '""');
+      await client.query(`CREATE DATABASE "${safeName}" ENCODING 'UTF8'`);
+    }
+    console.log(`PostgreSQL database "${dbName}" is ready (UTF8).`);
+  } finally {
+    await client.end();
+  }
 }
 
 ensureDatabase().catch((err) => {
-  console.error('Failed to ensure MySQL database:', err);
+  console.error('Failed to ensure PostgreSQL database:', err);
   process.exit(1);
 });
-

@@ -257,7 +257,7 @@ export async function runSerializableScheduleTx<T>(
   const execOnce = () =>
     prisma.$transaction(
       async (tx) => {
-        await tx.$queryRaw`SELECT id FROM PortalSetting WHERE id = 'singleton' FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM "PortalSetting" WHERE id = 'singleton' FOR UPDATE`;
         return fn(tx);
       },
       {
@@ -271,10 +271,11 @@ export async function runSerializableScheduleTx<T>(
     return await execOnce();
   } catch (err: any) {
     if (err instanceof AppError) throw err;
+    const rawPgCode = String(err?.meta?.code || '');
     const isConflictOrDeadlock =
       err?.code === 'P2002' ||
       err?.code === 'P2034' ||
-      (err?.code === 'P2010' && String(err?.meta?.code) === '1213');
+      (err?.code === 'P2010' && (rawPgCode === '40001' || rawPgCode === '40P01'));
     if (isConflictOrDeadlock) {
       await new Promise((r) => setTimeout(r, 80));
       if (conflictProbe) {
