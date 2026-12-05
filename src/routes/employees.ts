@@ -12,6 +12,11 @@ import { computeProfileCompletion } from '../services/profileCompletion.js';
 import { formatIst, normalizeToIstDayUtc } from '../utils/time.js';
 import { formatPersonLabel, formatRoleLabel } from '../utils/userHelpers.js';
 import { isTrainerRole, resolveAllowedTrackFilter } from '../services/access.js';
+import {
+  buildPrismaFieldSearchOr,
+  parseSearchQuery,
+  rankSearchResults,
+} from '../services/smartSearch.js';
 
 const router = Router();
 router.use(authenticate);
@@ -88,12 +93,18 @@ router.get(
         where.tracks = { some: { trackId: { in: allowedTracks } } };
       }
 
-      if (search) {
-        where.OR = [
-          { name: { contains: search, mode: 'insensitive' } },
-          { email: { contains: search, mode: 'insensitive' } },
-          { designation: { contains: search, mode: 'insensitive' } },
-        ];
+      const parsedSearch = parseSearchQuery(search || '');
+      if (parsedSearch.hasQuery) {
+        const searchOr = buildPrismaFieldSearchOr<Prisma.UserWhereInput>(parsedSearch, (term) => [
+          { id: { contains: term, mode: 'insensitive' } },
+          { name: { contains: term, mode: 'insensitive' } },
+          { email: { contains: term, mode: 'insensitive' } },
+          { designation: { contains: term, mode: 'insensitive' } },
+          { tracks: { some: { track: { name: { contains: term, mode: 'insensitive' } } } } },
+        ]);
+        if (searchOr.length > 0) {
+          where.OR = searchOr;
+        }
       }
 
       const users = await prisma.user.findMany({
@@ -110,7 +121,7 @@ router.get(
         },
       });
 
-      const data = users.map((u) => {
+      const rawData = users.map((u) => {
         const designation = u.designation?.trim() || formatRoleLabel(u.role);
         return {
           id: u.id,
@@ -142,6 +153,18 @@ router.get(
           createdAt: u.createdAt,
         };
       });
+
+      const data = parsedSearch.hasQuery
+        ? rankSearchResults(rawData, parsedSearch, (e) => [
+            { value: e.name, weight: 3 },
+            { value: e.email, weight: 2.5 },
+            { value: e.id, weight: 2.5 },
+            { value: e.designation, weight: 1.8 },
+            { value: e.tracks.map((t) => t.name).join(' '), weight: 1.4 },
+            { value: e.currentBatch?.name, weight: 1.2 },
+            { value: e.currentBatch?.courseTitle, weight: 1.2 },
+          ]).map((r) => ({ ...r.item, matchedTerms: r.matchedTerms }))
+        : rawData.map((item) => ({ ...item, matchedTerms: [] as string[] }));
 
       return res.json({ employees: data });
     } catch (err) {

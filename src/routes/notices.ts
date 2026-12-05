@@ -17,9 +17,32 @@ import { assertCanAccessTrack, isTrainerRole } from '../services/access.js';
 import { createNotification, notifyEvent } from '../services/notifications.js';
 import { sendNoticePostedEmail } from '../utils/mailer.js';
 import { saveUploadedFile, uploadMaterialMiddleware } from '../services/storage.js';
+import {
+  buildPrismaFieldSearchOr,
+  parseSearchQuery,
+  scoreSearchRecord,
+} from '../services/smartSearch.js';
 
 const router = Router();
 router.use(authenticate);
+
+const NEW_NOTICE_WINDOW_MS = 48 * 60 * 60 * 1000;
+
+export function formatNoticeTimestamps(createdAt: Date, editedAt: Date | null) {
+  const isNew = Date.now() - createdAt.getTime() <= NEW_NOTICE_WINDOW_MS;
+  return {
+    createdAt,
+    createdAtIst: formatIst(createdAt, 'dd MMM yyyy, h:mm a'),
+    createdDateIst: formatIst(createdAt, 'dd MMMM yyyy'),
+    createdTimeIst: formatIst(createdAt, 'h:mm a'),
+    editedAt,
+    editedAtIst: editedAt ? formatIst(editedAt, 'dd MMM yyyy, h:mm a') : null,
+    editedDateIst: editedAt ? formatIst(editedAt, 'dd MMMM yyyy') : null,
+    editedTimeIst: editedAt ? formatIst(editedAt, 'h:mm a') : null,
+    isEdited: Boolean(editedAt),
+    isNew,
+  };
+}
 
 const noticeBodySchema = z.object({
   title: z.string().trim().min(2, 'Title is required').max(160),
@@ -74,7 +97,13 @@ async function countNoticeAudience(notice: {
 router.get('/', async (req, res, next) => {
   try {
     const now = new Date();
-    const where: Prisma.NoticeWhereInput = { deletedAt: null };
+    const searchRaw = typeof req.query.search === 'string' ? req.query.search : '';
+    const priorityFilter =
+      typeof req.query.priority === 'string' ? req.query.priority.toUpperCase() : 'ALL';
+    const sortBy = typeof req.query.sort === 'string' ? req.query.sort : 'latest';
+    const parsedSearch = parseSearchQuery(searchRaw);
+
+    const andClauses: Prisma.NoticeWhereInput[] = [];
 
     if (req.user!.role === Role.STUDENT) {
       const orClauses: Prisma.NoticeWhereInput[] = [
@@ -86,17 +115,41 @@ router.get('/', async (req, res, next) => {
       if (req.user!.studentBatchId) {
         orClauses.push({ audience: NoticeAudience.BATCH, batchId: req.user!.studentBatchId });
       }
-      where.AND = [
+      andClauses.push(
         { OR: orClauses },
         { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
-      ];
+      );
     } else if (isTrainerRole(req.user!)) {
-      where.OR = [
-        { audience: NoticeAudience.ALL_STUDENTS },
-        { trackId: { in: req.user!.trackIds } },
-        { batch: { course: { trackId: { in: req.user!.trackIds } } } },
-      ];
+      andClauses.push({
+        OR: [
+          { audience: NoticeAudience.ALL_STUDENTS },
+          { trackId: { in: req.user!.trackIds } },
+          { batch: { course: { trackId: { in: req.user!.trackIds } } } },
+        ],
+      });
     }
+
+    if (priorityFilter === NoticePriority.IMPORTANT || priorityFilter === NoticePriority.NORMAL) {
+      andClauses.push({ priority: priorityFilter as NoticePriority });
+    }
+
+    if (parsedSearch.hasQuery) {
+      const searchOr = buildPrismaFieldSearchOr<Prisma.NoticeWhereInput>(parsedSearch, (term) => [
+        { title: { contains: term, mode: 'insensitive' } },
+        { message: { contains: term, mode: 'insensitive' } },
+        { track: { name: { contains: term, mode: 'insensitive' } } },
+        { batch: { name: { contains: term, mode: 'insensitive' } } },
+        { createdBy: { name: { contains: term, mode: 'insensitive' } } },
+      ]);
+      if (searchOr.length > 0) {
+        andClauses.push({ OR: searchOr });
+      }
+    }
+
+    const where: Prisma.NoticeWhereInput = {
+      deletedAt: null,
+      ...(andClauses.length > 0 ? { AND: andClauses } : {}),
+    };
 
     const notices = await prisma.notice.findMany({
       where,
@@ -110,8 +163,47 @@ router.get('/', async (req, res, next) => {
       },
     });
 
+    const scoredNotices = notices
+      .map((n) => {
+        const authorLabel = formatPersonLabel(n.createdBy);
+        if (!parsedSearch.hasQuery) {
+          return { notice: n, authorLabel, score: 1, matchedTerms: [] as string[] };
+        }
+        const { score, matchedTerms } = scoreSearchRecord(parsedSearch, [
+          { value: n.title, weight: 3 },
+          { value: n.message, weight: 1.5 },
+          { value: n.track?.name, weight: 1.5 },
+          { value: n.batch?.name, weight: 1.5 },
+          { value: authorLabel, weight: 1.2 },
+          { value: n.priority, weight: 1 },
+        ]);
+        return { notice: n, authorLabel, score, matchedTerms };
+      })
+      .filter((entry) => entry.score > 0);
+
+    scoredNotices.sort((a, b) => {
+      if (parsedSearch.hasQuery && b.score !== a.score) {
+        return b.score - a.score;
+      }
+      if (sortBy === 'important') {
+        const pDiff =
+          (b.notice.priority === NoticePriority.IMPORTANT ? 1 : 0) -
+          (a.notice.priority === NoticePriority.IMPORTANT ? 1 : 0);
+        if (pDiff !== 0) return pDiff;
+      }
+      if (sortBy === 'updated') {
+        const aTime = (a.notice.editedAt ?? a.notice.createdAt).getTime();
+        const bTime = (b.notice.editedAt ?? b.notice.createdAt).getTime();
+        if (bTime !== aTime) return bTime - aTime;
+      }
+      if (a.notice.pinned !== b.notice.pinned) {
+        return a.notice.pinned ? -1 : 1;
+      }
+      return b.notice.createdAt.getTime() - a.notice.createdAt.getTime();
+    });
+
     const formatted = await Promise.all(
-      notices.map(async (n) => ({
+      scoredNotices.map(async ({ notice: n, authorLabel, matchedTerms }) => ({
         id: n.id,
         title: n.title,
         message: n.message,
@@ -127,10 +219,10 @@ router.get('/', async (req, res, next) => {
         attachmentUrl: n.attachmentUrl,
         attachmentName: n.attachmentName,
         createdById: n.createdById,
-        authorLabel: formatPersonLabel(n.createdBy),
+        authorLabel,
         audienceCount: await countNoticeAudience(n),
-        createdAt: n.createdAt,
-        createdAtIst: formatIst(n.createdAt, 'dd MMM yyyy, h:mm a'),
+        matchedTerms,
+        ...formatNoticeTimestamps(n.createdAt, n.editedAt),
       })),
     );
 
@@ -260,8 +352,11 @@ router.post(
       return res.status(201).json({
         notice: {
           ...notice,
+          trackName: notice.track?.name ?? null,
+          batchName: notice.batch?.name ?? null,
           authorLabel,
           audienceCount: students.length,
+          ...formatNoticeTimestamps(notice.createdAt, notice.editedAt),
         },
       });
     } catch (err) {
@@ -285,6 +380,20 @@ router.patch(
       }
 
       const parsed = noticeBodySchema.partial().parse(req.body);
+      const contentChanged =
+        (parsed.title !== undefined && parsed.title !== existing.title) ||
+        (parsed.message !== undefined && parsed.message !== existing.message) ||
+        (parsed.priority !== undefined && parsed.priority !== existing.priority) ||
+        parsed.expiresAt !== undefined;
+
+      const resolvedExpiresAt =
+        parsed.expiresAt === undefined
+          ? undefined
+          : parsed.expiresAt && /^\d{4}-\d{2}-\d{2}$/.test(parsed.expiresAt)
+            ? new Date(normalizeToIstDayUtc(parsed.expiresAt).getTime() + 24 * 60 * 60 * 1000 - 1)
+            : null;
+
+      // Never overwrite createdAt; update only editedAt on content modification
       const updated = await prisma.notice.update({
         where: { id },
         data: {
@@ -292,6 +401,15 @@ router.patch(
           ...(parsed.message !== undefined ? { message: parsed.message } : {}),
           ...(parsed.priority !== undefined ? { priority: parsed.priority } : {}),
           ...(parsed.pinned !== undefined ? { pinned: Boolean(parsed.pinned) } : {}),
+          ...(resolvedExpiresAt !== undefined ? { expiresAt: resolvedExpiresAt } : {}),
+          ...(contentChanged || parsed.pinned === undefined ? { editedAt: new Date() } : {}),
+        },
+        include: {
+          track: { select: { id: true, name: true } },
+          batch: { select: { id: true, name: true } },
+          createdBy: {
+            select: { id: true, name: true, role: true, designation: true, deletedAt: true },
+          },
         },
       });
 
@@ -311,7 +429,26 @@ router.patch(
         isDemo: existing.isDemo,
       });
 
-      return res.json({ notice: updated });
+      await prisma.auditLog.create({
+        data: {
+          userId: req.user!.id,
+          action: 'UPDATE_NOTICE',
+          entity: 'Notice',
+          entityId: id,
+          details: { title: updated.title, editedAt: updated.editedAt },
+        },
+      });
+
+      return res.json({
+        notice: {
+          ...updated,
+          trackName: updated.track?.name ?? null,
+          batchName: updated.batch?.name ?? null,
+          authorLabel: formatPersonLabel(updated.createdBy),
+          audienceCount: await countNoticeAudience(updated),
+          ...formatNoticeTimestamps(updated.createdAt, updated.editedAt),
+        },
+      });
     } catch (err) {
       next(err);
     }

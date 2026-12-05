@@ -9,6 +9,11 @@ import { formatIst } from '../utils/time.js';
 import { assertCanAccessTrack, isTrainerRole, resolveAllowedTrackFilter } from '../services/access.js';
 import { notifyEvent } from '../services/notifications.js';
 import { saveUploadedFile, uploadMaterialMiddleware } from '../services/storage.js';
+import {
+  buildPrismaFieldSearchOr,
+  parseSearchQuery,
+  rankSearchResults,
+} from '../services/smartSearch.js';
 
 const router = Router();
 router.use(authenticate);
@@ -27,8 +32,11 @@ router.get('/', async (req, res, next) => {
     const requestedTrackId =
       typeof req.query.trackId === 'string' ? req.query.trackId : undefined;
     const batchId = typeof req.query.batchId === 'string' ? req.query.batchId : undefined;
+    const kindFilter = typeof req.query.kind === 'string' ? req.query.kind.toUpperCase() : 'ALL';
+    const searchRaw = typeof req.query.search === 'string' ? req.query.search : '';
+    const parsedSearch = parseSearchQuery(searchRaw);
 
-    const where: Prisma.StudyMaterialWhereInput = { deletedAt: null };
+    const andClauses: Prisma.StudyMaterialWhereInput[] = [];
 
     if (req.user!.role === Role.STUDENT) {
       const orClauses: Prisma.StudyMaterialWhereInput[] = [];
@@ -39,16 +47,39 @@ router.get('/', async (req, res, next) => {
         orClauses.push({ trackId: req.user!.studentTrackId, batchId: null });
       }
       if (orClauses.length === 0) return res.json({ materials: [] });
-      where.OR = orClauses;
+      andClauses.push({ OR: orClauses });
     } else {
       const allowedTracks = resolveAllowedTrackFilter(req.user!, requestedTrackId);
       if (allowedTracks) {
-        where.trackId = { in: allowedTracks };
+        andClauses.push({ trackId: { in: allowedTracks } });
       }
       if (batchId && batchId !== 'all') {
-        where.batchId = batchId;
+        andClauses.push({ batchId });
       }
     }
+
+    if (kindFilter === MaterialKind.FILE || kindFilter === MaterialKind.LINK) {
+      andClauses.push({ kind: kindFilter as MaterialKind });
+    }
+
+    if (parsedSearch.hasQuery) {
+      const searchOr = buildPrismaFieldSearchOr<Prisma.StudyMaterialWhereInput>(parsedSearch, (term) => [
+        { title: { contains: term, mode: 'insensitive' } },
+        { description: { contains: term, mode: 'insensitive' } },
+        { originalName: { contains: term, mode: 'insensitive' } },
+        { track: { name: { contains: term, mode: 'insensitive' } } },
+        { batch: { name: { contains: term, mode: 'insensitive' } } },
+        { uploadedBy: { name: { contains: term, mode: 'insensitive' } } },
+      ]);
+      if (searchOr.length > 0) {
+        andClauses.push({ OR: searchOr });
+      }
+    }
+
+    const where: Prisma.StudyMaterialWhereInput = {
+      deletedAt: null,
+      ...(andClauses.length > 0 ? { AND: andClauses } : {}),
+    };
 
     const materials = await prisma.studyMaterial.findMany({
       where,
@@ -62,26 +93,40 @@ router.get('/', async (req, res, next) => {
       },
     });
 
-    return res.json({
-      materials: materials.map((m) => ({
-        id: m.id,
-        title: m.title,
-        description: m.description,
-        kind: m.kind,
-        fileUrl: m.fileUrl,
-        externalUrl: m.externalUrl,
-        originalName: m.originalName,
-        mimeType: m.mimeType,
-        fileSize: m.fileSize,
-        trackId: m.trackId,
-        trackName: m.track?.name ?? null,
-        batchId: m.batchId,
-        batchName: m.batch?.name ?? null,
-        uploadedByLabel: formatPersonLabel(m.uploadedBy),
-        createdAt: m.createdAt,
-        createdAtIst: formatIst(m.createdAt, 'dd MMM yyyy'),
-      })),
-    });
+    const formatted = materials.map((m) => ({
+      id: m.id,
+      title: m.title,
+      description: m.description,
+      kind: m.kind,
+      fileUrl: m.fileUrl,
+      externalUrl: m.externalUrl,
+      originalName: m.originalName,
+      mimeType: m.mimeType,
+      fileSize: m.fileSize,
+      trackId: m.trackId,
+      trackName: m.track?.name ?? null,
+      batchId: m.batchId,
+      batchName: m.batch?.name ?? null,
+      uploadedByLabel: formatPersonLabel(m.uploadedBy),
+      createdAt: m.createdAt,
+      createdAtIst: formatIst(m.createdAt, 'dd MMM yyyy'),
+    }));
+
+    if (parsedSearch.hasQuery) {
+      const ranked = rankSearchResults(formatted, parsedSearch, (m) => [
+        { value: m.title, weight: 3 },
+        { value: m.description, weight: 1.5 },
+        { value: m.originalName, weight: 1.5 },
+        { value: m.batchName, weight: 1.4 },
+        { value: m.trackName, weight: 1.4 },
+        { value: m.uploadedByLabel, weight: 1.2 },
+      ]);
+      return res.json({
+        materials: ranked.map((r) => ({ ...r.item, matchedTerms: r.matchedTerms })),
+      });
+    }
+
+    return res.json({ materials: formatted });
   } catch (err) {
     next(err);
   }

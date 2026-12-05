@@ -10,6 +10,11 @@ import { formatIst, istDateTimeToUtc, normalizeToIstDayUtc } from '../utils/time
 import { assertCanAccessBatch, isTrainerRole, resolveAllowedTrackFilter } from '../services/access.js';
 import { saveUploadedFile, uploadScreenshotsMiddleware } from '../services/storage.js';
 import { createNotification, notifyEvent } from '../services/notifications.js';
+import {
+  buildPrismaFieldSearchOr,
+  parseSearchQuery,
+  rankSearchResults,
+} from '../services/smartSearch.js';
 
 const router = Router();
 router.use(authenticate, requireRoles(Role.ADMIN, Role.EMPLOYEE, Role.MAIN_TRAINER, Role.TRAINER));
@@ -24,7 +29,7 @@ const createSessionSchema = z.object({
 });
 
 function buildSessionFilter(req: any): Prisma.SessionWhereInput {
-  const { trainerId, batchId, month, trackId } = req.query;
+  const { trainerId, batchId, month, trackId, status, search } = req.query;
   const where: Prisma.SessionWhereInput = {};
 
   const allowedTracks = resolveAllowedTrackFilter(
@@ -43,6 +48,26 @@ function buildSessionFilter(req: any): Prisma.SessionWhereInput {
 
   if (typeof batchId === 'string' && batchId && batchId !== 'all') {
     where.batchId = batchId;
+  }
+
+  if (typeof status === 'string' && status !== 'all' && Object.values(SessionStatus).includes(status as SessionStatus)) {
+    where.status = status as SessionStatus;
+  }
+
+  if (typeof search === 'string' && search.trim()) {
+    const parsed = parseSearchQuery(search);
+    if (parsed.hasQuery) {
+      const searchOr = buildPrismaFieldSearchOr<Prisma.SessionWhereInput>(parsed, (term) => [
+        { batch: { name: { contains: term, mode: 'insensitive' } } },
+        { batch: { course: { title: { contains: term, mode: 'insensitive' } } } },
+        { topic: { title: { contains: term, mode: 'insensitive' } } },
+        { trainer: { name: { contains: term, mode: 'insensitive' } } },
+        { notes: { contains: term, mode: 'insensitive' } },
+      ]);
+      if (searchOr.length > 0) {
+        where.OR = searchOr;
+      }
+    }
   }
 
   if (typeof month === 'string' && /^\d{4}-\d{2}$/.test(month)) {
@@ -119,6 +144,21 @@ router.get('/', async (req, res, next) => {
         createdAt: s.createdAt,
       };
     });
+
+    const parsedSearch = parseSearchQuery(typeof req.query.search === 'string' ? req.query.search : '');
+    if (parsedSearch.hasQuery) {
+      const ranked = rankSearchResults(formatted, parsedSearch, (s) => [
+        { value: s.topicTitle, weight: 3 },
+        { value: s.batchName, weight: 2.5 },
+        { value: s.courseTitle, weight: 2 },
+        { value: s.courseShortName, weight: 1.8 },
+        { value: s.trainerName, weight: 1.8 },
+        { value: s.notes, weight: 1.2 },
+      ]);
+      return res.json({
+        sessions: ranked.map((r) => ({ ...r.item, matchedTerms: r.matchedTerms })),
+      });
+    }
 
     return res.json({ sessions: formatted });
   } catch (err) {

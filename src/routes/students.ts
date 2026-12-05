@@ -12,6 +12,12 @@ import { formatPersonLabel } from '../utils/userHelpers.js';
 import { assertCanAccessTrack, isTrainerRole, resolveAllowedTrackFilter } from '../services/access.js';
 import { notifyEvent } from '../services/notifications.js';
 import { uploadCsvMiddleware } from '../services/storage.js';
+import {
+  buildPrismaFieldSearchOr,
+  buildPrismaTokenIntersectionAnd,
+  parseSearchQuery,
+  rankSearchResults,
+} from '../services/smartSearch.js';
 
 const router = Router();
 router.use(authenticate);
@@ -127,35 +133,108 @@ router.get(
         where.studentProfile = { is: spFilter };
       }
 
-      if (search) {
-        where.OR = [
-          { name: { contains: search, mode: 'insensitive' } },
-          { email: { contains: search, mode: 'insensitive' } },
-          { studentProfile: { is: { college: { contains: search, mode: 'insensitive' } } } },
-          { studentProfile: { is: { phone: { contains: search, mode: 'insensitive' } } } },
-        ];
+      const parsedSearch = parseSearchQuery(search);
+      const makeStrictStudentClauses = (term: string): Prisma.UserWhereInput[] => [
+        { id: { contains: term, mode: 'insensitive' } },
+        { name: { contains: term, mode: 'insensitive' } },
+        { email: { contains: term, mode: 'insensitive' } },
+        { studentProfile: { is: { college: { contains: term, mode: 'insensitive' } } } },
+        { studentProfile: { is: { phone: { contains: term, mode: 'insensitive' } } } },
+        { studentProfile: { is: { batch: { name: { contains: term, mode: 'insensitive' } } } } },
+        { studentProfile: { is: { track: { name: { contains: term, mode: 'insensitive' } } } } },
+      ];
+      const makeFastStudentClauses = (term: string): Prisma.UserWhereInput[] => [
+        { id: { contains: term, mode: 'insensitive' } },
+        { name: { contains: term, mode: 'insensitive' } },
+        { email: { contains: term, mode: 'insensitive' } },
+      ];
+
+      const sortField = typeof req.query.sort === 'string' ? req.query.sort : 'createdAt';
+      const sortOrder: Prisma.UserOrderByWithRelationInput =
+        sortField === 'name' ? { name: 'asc' } : { createdAt: 'desc' };
+
+      const includeRelations = {
+        studentProfile: {
+          include: {
+            track: { select: { id: true, name: true } },
+            batch: { select: { id: true, name: true } },
+          },
+        },
+      };
+
+      let pageStudents: any[] = [];
+      let total = 0;
+      const matchedMap = new Map<string, string[]>();
+
+      if (parsedSearch.hasQuery) {
+        let candidates: any[] = [];
+        if (parsedSearch.tokens.length >= 2) {
+          candidates = await prisma.user.findMany({
+            where: {
+              ...where,
+              AND: buildPrismaTokenIntersectionAnd(parsedSearch, makeStrictStudentClauses),
+            },
+            orderBy: sortOrder,
+            take: 80,
+            include: includeRelations,
+          });
+        }
+        if (candidates.length < 15) {
+          const searchOr = buildPrismaFieldSearchOr(parsedSearch, makeFastStudentClauses);
+          for (const tok of parsedSearch.tokens) {
+            searchOr.push(
+              { studentProfile: { is: { college: { contains: tok, mode: 'insensitive' } } } },
+              { studentProfile: { is: { phone: { contains: tok, mode: 'insensitive' } } } },
+              { studentProfile: { is: { batch: { name: { contains: tok, mode: 'insensitive' } } } } },
+              { studentProfile: { is: { track: { name: { contains: tok, mode: 'insensitive' } } } } },
+            );
+          }
+          if (searchOr.length > 0) {
+            const broad = await prisma.user.findMany({
+              where: {
+                ...where,
+                OR: searchOr,
+                ...(candidates.length > 0 ? { id: { notIn: candidates.map((c) => c.id) } } : {}),
+              },
+              orderBy: sortOrder,
+              take: 80,
+              include: includeRelations,
+            });
+            candidates = [...candidates, ...broad];
+          }
+        }
+        const ranked = rankSearchResults(candidates, parsedSearch, (u) => [
+          { value: u.name, weight: 3 },
+          { value: u.email, weight: 2.5 },
+          { value: u.id, weight: 2.5 },
+          { value: u.studentProfile?.batch?.name, weight: 1.8 },
+          { value: u.studentProfile?.track?.name, weight: 1.5 },
+          { value: u.studentProfile?.college, weight: 1.2 },
+          { value: u.studentProfile?.phone, weight: 1.5 },
+        ]);
+        total = ranked.length;
+        const sliced = ranked.slice((page - 1) * limit, page * limit);
+        pageStudents = sliced.map((r) => {
+          matchedMap.set(r.item.id, r.matchedTerms);
+          return r.item;
+        });
+      } else {
+        const [cnt, rows] = await Promise.all([
+          prisma.user.count({ where }),
+          prisma.user.findMany({
+            where,
+            orderBy: sortOrder,
+            skip: (page - 1) * limit,
+            take: limit,
+            include: includeRelations,
+          }),
+        ]);
+        total = cnt;
+        pageStudents = rows;
       }
 
-      const [total, students] = await Promise.all([
-        prisma.user.count({ where }),
-        prisma.user.findMany({
-          where,
-          orderBy: { createdAt: 'desc' },
-          skip: (page - 1) * limit,
-          take: limit,
-          include: {
-            studentProfile: {
-              include: {
-                track: { select: { id: true, name: true } },
-                batch: { select: { id: true, name: true } },
-              },
-            },
-          },
-        }),
-      ]);
-
       return res.json({
-        students: students.map((u) => ({
+        students: pageStudents.map((u) => ({
           id: u.id,
           name: u.name,
           email: u.email,
@@ -172,6 +251,7 @@ router.get(
           photoUrl: u.studentProfile?.photoUrl ?? null,
           isDemo: u.isDemo,
           createdAt: u.createdAt,
+          matchedTerms: matchedMap.get(u.id) ?? [],
         })),
         total,
         page,

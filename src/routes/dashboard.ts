@@ -22,6 +22,12 @@ import { computeProfileCompletion } from '../services/profileCompletion.js';
 import { computeJoinWindow } from './batches.js';
 import { isTrainerRole, resolveAllowedTrackFilter } from '../services/access.js';
 import { getPortalSettings } from '../services/scheduler.js';
+import {
+  buildPrismaFieldSearchOr,
+  buildPrismaTokenIntersectionAnd,
+  parseSearchQuery,
+  rankSearchResults,
+} from '../services/smartSearch.js';
 
 const router = Router();
 router.use(authenticate);
@@ -84,9 +90,9 @@ router.get('/admin', requireRoles(Role.ADMIN, Role.EMPLOYEE), async (req, res, n
       }),
       rangeDays > 7
         ? prisma.session.findMany({
-            where: { date: { gte: rangeStartUtc, lte: weekEndUtc }, ...sessionTrackFilter },
-            select: { date: true, studentsPresent: true },
-          })
+          where: { date: { gte: rangeStartUtc, lte: weekEndUtc }, ...sessionTrackFilter },
+          select: { date: true, studentsPresent: true },
+        })
         : Promise.resolve(null),
       prisma.session.findMany({
         where: sessionTrackFilter,
@@ -607,16 +613,16 @@ router.get('/student', requireRoles(Role.STUDENT), async (req, res, next) => {
       }),
       sp?.batchId || sp?.trackId
         ? prisma.studyMaterial.findMany({
-            where: {
-              deletedAt: null,
-              OR: [
-                ...(sp.batchId ? [{ batchId: sp.batchId }] : []),
-                ...(sp.trackId ? [{ trackId: sp.trackId, batchId: null }] : []),
-              ],
-            },
-            orderBy: { createdAt: 'desc' },
-            take: 4,
-          })
+          where: {
+            deletedAt: null,
+            OR: [
+              ...(sp.batchId ? [{ batchId: sp.batchId }] : []),
+              ...(sp.trackId ? [{ trackId: sp.trackId, batchId: null }] : []),
+            ],
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 4,
+        })
         : Promise.resolve([]),
       prisma.user.count({ where: { isDemo: true, deletedAt: null } }),
     ]);
@@ -634,7 +640,15 @@ router.get('/student', requireRoles(Role.STUDENT), async (req, res, next) => {
         pinned: n.pinned,
         authorLabel: formatPersonLabel(n.createdBy),
         createdAt: n.createdAt,
-        createdAtIst: formatIst(n.createdAt, 'dd MMM, h:mm a'),
+        createdAtIst: formatIst(n.createdAt, 'dd MMM yyyy, h:mm a'),
+        createdDateIst: formatIst(n.createdAt, 'dd MMMM yyyy'),
+        createdTimeIst: formatIst(n.createdAt, 'h:mm a'),
+        editedAt: n.editedAt,
+        editedAtIst: n.editedAt ? formatIst(n.editedAt, 'dd MMM yyyy, h:mm a') : null,
+        editedDateIst: n.editedAt ? formatIst(n.editedAt, 'dd MMMM yyyy') : null,
+        editedTimeIst: n.editedAt ? formatIst(n.editedAt, 'h:mm a') : null,
+        isEdited: Boolean(n.editedAt),
+        isNew: Date.now() - n.createdAt.getTime() <= 48 * 60 * 60 * 1000,
       })),
       recentMaterials: materials.map((m) => ({
         id: m.id,
@@ -654,195 +668,683 @@ router.get('/student', requireRoles(Role.STUDENT), async (req, res, next) => {
   }
 });
 
-// Global top-bar search strictly filtered by role, track, and deletedAt: null (no mode: 'insensitive')
+// Global top-bar search strictly filtered by role, track, batch, and deletedAt: null
 router.get('/search', async (req, res, next) => {
   try {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-    if (!q) {
-      return res.json({ trainers: [], students: [], batches: [], sessions: [], topics: [] });
+    const rawQ =
+      typeof req.query.q === 'string'
+        ? req.query.q
+        : typeof req.query.search === 'string'
+          ? req.query.search
+          : '';
+    const typeFilter =
+      typeof req.query.type === 'string' ? req.query.type.toLowerCase() : 'all';
+    const limit = Math.min(20, Math.max(3, Number(req.query.limit) || 8));
+    const parsed = parseSearchQuery(rawQ);
+
+    if (!parsed.hasQuery) {
+      return res.json({
+        trainers: [],
+        students: [],
+        batches: [],
+        classes: [],
+        sessions: [],
+        topics: [],
+        notices: [],
+        materials: [],
+        meta: { normalizedQuery: '', tokens: [], totalCount: 0, type: typeFilter },
+      });
     }
+
+    const wantAll = typeFilter === 'all' || !typeFilter;
+    const want = (category: string) =>
+      wantAll ||
+      typeFilter === category ||
+      (typeFilter === 'people' && (category === 'trainers' || category === 'students'));
 
     const role = req.user!.role;
     const isFullScope = role === Role.ADMIN || role === Role.EMPLOYEE;
     const isTrainer = isTrainerRole(req.user!);
+    const now = new Date();
+
+    const applySlice = <T>(
+      items: T[],
+      getFields: (item: T) => Array<{ value?: string | null; weight?: number }>,
+    ) => rankSearchResults(items, parsed, getFields).slice(0, limit);
 
     if (role === Role.STUDENT) {
-      const [batches, topics] = await Promise.all([
-        req.user!.studentBatchId
+      const studentNoticeOr: Prisma.NoticeWhereInput[] = [{ audience: NoticeAudience.ALL_STUDENTS }];
+      if (req.user!.studentTrackId) {
+        studentNoticeOr.push({ audience: NoticeAudience.TRACK, trackId: req.user!.studentTrackId });
+      }
+      if (req.user!.studentBatchId) {
+        studentNoticeOr.push({ audience: NoticeAudience.BATCH, batchId: req.user!.studentBatchId });
+      }
+
+      const [batchRows, classRows, topicRows, noticeRows, materialRows] = await Promise.all([
+        (want('batches') || want('trainers')) && req.user!.studentBatchId
           ? prisma.batch.findMany({
-              where: {
-                id: req.user!.studentBatchId,
-                OR: [
-                  { name: { contains: q, mode: 'insensitive' } },
-                  { course: { title: { contains: q, mode: 'insensitive' } } },
-                ],
-              },
-              select: {
-                id: true,
-                name: true,
-                course: { select: { shortName: true } },
-                trainer: { select: { name: true, role: true, designation: true, deletedAt: true } },
-              },
-              take: 5,
-            })
-          : Promise.resolve([]),
-        req.user!.studentTrackId
-          ? prisma.topic.findMany({
-              where: {
-                module: { course: { trackId: req.user!.studentTrackId } },
-                OR: [
-                  { title: { contains: q, mode: 'insensitive' } },
-                  { module: { title: { contains: q, mode: 'insensitive' } } },
-                ],
-              },
-              select: {
-                id: true,
-                title: true,
-                durationMinutes: true,
-                module: {
-                  select: { title: true, course: { select: { id: true, shortName: true } } },
+            where: {
+              id: req.user!.studentBatchId,
+              OR: buildPrismaFieldSearchOr<Prisma.BatchWhereInput>(parsed, (term) => [
+                { id: { contains: term, mode: 'insensitive' } },
+                { name: { contains: term, mode: 'insensitive' } },
+                { course: { title: { contains: term, mode: 'insensitive' } } },
+                { course: { shortName: { contains: term, mode: 'insensitive' } } },
+                { trainer: { name: { contains: term, mode: 'insensitive' } } },
+              ]),
+            },
+            select: {
+              id: true,
+              name: true,
+              course: { select: { title: true, shortName: true } },
+              trainer: {
+                select: {
+                  id: true,
+                  name: true,
+                  role: true,
+                  designation: true,
+                  deletedAt: true,
+                  profile: { select: { photoUrl: true } },
                 },
               },
-              take: 5,
-            })
+            },
+            take: 10,
+          })
+          : Promise.resolve([]),
+        want('classes') && req.user!.studentBatchId
+          ? prisma.scheduledClass.findMany({
+            where: {
+              batchId: req.user!.studentBatchId,
+              OR: buildPrismaFieldSearchOr<Prisma.ScheduledClassWhereInput>(parsed, (term) => [
+                { batch: { name: { contains: term, mode: 'insensitive' } } },
+                { batch: { course: { title: { contains: term, mode: 'insensitive' } } } },
+                { topic: { title: { contains: term, mode: 'insensitive' } } },
+                { cancelReason: { contains: term, mode: 'insensitive' } },
+              ]),
+            },
+            select: {
+              id: true,
+              startAt: true,
+              endAt: true,
+              status: true,
+              batch: { select: { id: true, name: true, course: { select: { shortName: true } } } },
+              topic: { select: { title: true } },
+            },
+            orderBy: { startAt: 'desc' },
+            take: 25,
+          })
+          : Promise.resolve([]),
+        want('topics') && req.user!.studentTrackId
+          ? prisma.topic.findMany({
+            where: {
+              module: { course: { trackId: req.user!.studentTrackId } },
+              OR: buildPrismaFieldSearchOr<Prisma.TopicWhereInput>(parsed, (term) => [
+                { title: { contains: term, mode: 'insensitive' } },
+                { module: { title: { contains: term, mode: 'insensitive' } } },
+                { module: { course: { title: { contains: term, mode: 'insensitive' } } } },
+              ]),
+            },
+            select: {
+              id: true,
+              title: true,
+              durationMinutes: true,
+              module: {
+                select: {
+                  title: true,
+                  course: { select: { id: true, title: true, shortName: true } },
+                },
+              },
+            },
+            take: 30,
+          })
+          : Promise.resolve([]),
+        want('notices')
+          ? prisma.notice.findMany({
+            where: {
+              deletedAt: null,
+              AND: [
+                { OR: studentNoticeOr },
+                { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+                {
+                  OR: buildPrismaFieldSearchOr<Prisma.NoticeWhereInput>(parsed, (term) => [
+                    { title: { contains: term, mode: 'insensitive' } },
+                    { message: { contains: term, mode: 'insensitive' } },
+                    { track: { name: { contains: term, mode: 'insensitive' } } },
+                    { batch: { name: { contains: term, mode: 'insensitive' } } },
+                  ]),
+                },
+              ],
+            },
+            select: {
+              id: true,
+              title: true,
+              message: true,
+              priority: true,
+              createdAt: true,
+              track: { select: { name: true } },
+              batch: { select: { name: true } },
+            },
+            take: 25,
+          })
+          : Promise.resolve([]),
+        want('materials') && (req.user!.studentBatchId || req.user!.studentTrackId)
+          ? prisma.studyMaterial.findMany({
+            where: {
+              deletedAt: null,
+              AND: [
+                {
+                  OR: [
+                    ...(req.user!.studentBatchId
+                      ? [{ batchId: req.user!.studentBatchId }]
+                      : []),
+                    ...(req.user!.studentTrackId
+                      ? [{ trackId: req.user!.studentTrackId, batchId: null }]
+                      : []),
+                  ],
+                },
+                {
+                  OR: buildPrismaFieldSearchOr<Prisma.StudyMaterialWhereInput>(parsed, (term) => [
+                    { title: { contains: term, mode: 'insensitive' } },
+                    { description: { contains: term, mode: 'insensitive' } },
+                    { originalName: { contains: term, mode: 'insensitive' } },
+                  ]),
+                },
+              ],
+            },
+            select: {
+              id: true,
+              title: true,
+              description: true,
+              kind: true,
+              originalName: true,
+              createdAt: true,
+              track: { select: { name: true } },
+              batch: { select: { name: true } },
+            },
+            take: 25,
+          })
           : Promise.resolve([]),
       ]);
 
+      const rankedTrainers = want('trainers')
+        ? applySlice(
+          batchRows
+            .map((b) => b.trainer)
+            .filter((t): t is NonNullable<typeof t> => Boolean(t && !t.deletedAt)),
+          (t) => [
+            { value: t.name, weight: 3 },
+            { value: t.designation, weight: 1.5 },
+          ],
+        )
+        : [];
+      const rankedBatches = want('batches')
+        ? applySlice(batchRows, (b) => [
+          { value: b.name, weight: 3 },
+          { value: b.id, weight: 2.5 },
+          { value: b.course.title, weight: 2.2 },
+          { value: b.course.shortName, weight: 2 },
+          { value: b.trainer?.name, weight: 1.5 },
+        ])
+        : [];
+      const rankedClasses = applySlice(classRows, (c) => [
+        { value: c.topic?.title, weight: 3 },
+        { value: c.batch.name, weight: 2.5 },
+        { value: c.batch.course.shortName, weight: 2 },
+        { value: c.status, weight: 1 },
+      ]);
+      const rankedTopics = applySlice(topicRows, (t) => [
+        { value: t.title, weight: 3 },
+        { value: t.module.title, weight: 2 },
+        { value: t.module.course.title, weight: 2 },
+        { value: t.module.course.shortName, weight: 1.5 },
+      ]);
+      const rankedNotices = applySlice(noticeRows, (n) => [
+        { value: n.title, weight: 3 },
+        { value: n.message, weight: 1.5 },
+        { value: n.batch?.name, weight: 1.2 },
+        { value: n.track?.name, weight: 1.2 },
+      ]);
+      const rankedMaterials = applySlice(materialRows, (m) => [
+        { value: m.title, weight: 3 },
+        { value: m.description, weight: 1.5 },
+        { value: m.originalName, weight: 1.5 },
+        { value: m.batch?.name, weight: 1.2 },
+      ]);
+
+      const totalCount =
+        rankedTrainers.length +
+        rankedBatches.length +
+        rankedClasses.length +
+        rankedTopics.length +
+        rankedNotices.length +
+        rankedMaterials.length;
+
       return res.json({
-        trainers: [],
+        trainers: rankedTrainers.map(({ item: t, score, matchedTerms }) => ({
+          id: t.id,
+          name: t.name,
+          displayName: formatPersonLabel(t),
+          email: null,
+          role: t.role,
+          status: 'ACTIVE',
+          photoUrl: t.profile?.photoUrl ?? null,
+          score,
+          matchedTerms,
+        })),
         students: [],
-        batches: batches.map((b) => ({
+        batches: rankedBatches.map(({ item: b, score, matchedTerms }) => ({
           id: b.id,
           name: b.name,
+          courseTitle: b.course.title,
           courseShortName: b.course.shortName,
           trainerName: b.trainer ? formatPersonLabel(b.trainer) : 'Unassigned',
+          score,
+          matchedTerms,
+        })),
+        classes: rankedClasses.map(({ item: c, score, matchedTerms }) => ({
+          id: c.id,
+          batchId: c.batch.id,
+          batchName: c.batch.name,
+          courseShortName: c.batch.course.shortName,
+          topicTitle: c.topic?.title || 'Scheduled Session',
+          dateIst: formatIst(c.startAt, 'dd MMM yyyy'),
+          timeRangeIst: `${formatIst(c.startAt, 'h:mm a')} – ${formatIst(c.endAt, 'h:mm a')}`,
+          status: c.status,
+          score,
+          matchedTerms,
         })),
         sessions: [],
-        topics: topics.map((t) => ({
+        topics: rankedTopics.map(({ item: t, score, matchedTerms }) => ({
           id: t.id,
           title: t.title,
           durationMinutes: t.durationMinutes,
           moduleTitle: t.module.title,
           courseId: t.module.course.id,
           courseShortName: t.module.course.shortName,
+          score,
+          matchedTerms,
         })),
+        notices: rankedNotices.map(({ item: n, score, matchedTerms }) => ({
+          id: n.id,
+          title: n.title,
+          priority: n.priority,
+          createdAtIst: formatIst(n.createdAt, 'dd MMM yyyy, h:mm a'),
+          score,
+          matchedTerms,
+        })),
+        materials: rankedMaterials.map(({ item: m, score, matchedTerms }) => ({
+          id: m.id,
+          title: m.title,
+          kind: m.kind,
+          createdAtIst: formatIst(m.createdAt, 'dd MMM yyyy'),
+          score,
+          matchedTerms,
+        })),
+        meta: {
+          normalizedQuery: parsed.normalized,
+          tokens: parsed.tokens,
+          totalCount,
+          type: typeFilter,
+        },
       });
     }
 
     const trackFilter = isTrainer ? { trackId: { in: req.user!.trackIds } } : {};
+    const noticeAccessOr: Prisma.NoticeWhereInput[] = isTrainer
+      ? [
+        { audience: NoticeAudience.ALL_STUDENTS },
+        { trackId: { in: req.user!.trackIds } },
+        { batch: { course: { trackId: { in: req.user!.trackIds } } } },
+      ]
+      : [];
 
-    const [trainers, students, batches, sessions, topics] = await Promise.all([
-      prisma.user.findMany({
-        where: {
-          deletedAt: null,
-          role: isFullScope
-            ? { in: [Role.ADMIN, Role.EMPLOYEE, Role.MAIN_TRAINER, Role.TRAINER] }
-            : { in: [Role.MAIN_TRAINER, Role.TRAINER] },
-          ...(isTrainer ? { tracks: { some: { trackId: { in: req.user!.trackIds } } } } : {}),
-          OR: [
-            { name: { contains: q, mode: 'insensitive' } },
-            { email: { contains: q, mode: 'insensitive' } },
-            { designation: { contains: q, mode: 'insensitive' } },
-          ],
-        },
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          role: true,
-          designation: true,
-          status: true,
-          profile: { select: { photoUrl: true } },
-        },
-        take: 5,
-      }),
-      prisma.user.findMany({
-        where: {
-          deletedAt: null,
-          role: Role.STUDENT,
-          ...(isTrainer ? { studentProfile: { is: { trackId: { in: req.user!.trackIds } } } } : {}),
-          OR: [
-            { name: { contains: q, mode: 'insensitive' } },
-            { email: { contains: q, mode: 'insensitive' } },
-          ],
-        },
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          studentProfile: {
-            select: {
-              batch: { select: { name: true } },
-              track: { select: { name: true } },
+    const [
+      trainerRows,
+      studentRows,
+      batchRows,
+      classRows,
+      sessionRows,
+      topicRows,
+      noticeRows,
+      materialRows,
+    ] = await Promise.all([
+      want('trainers')
+        ? prisma.user.findMany({
+          where: {
+            deletedAt: null,
+            role: isFullScope
+              ? { in: [Role.ADMIN, Role.EMPLOYEE, Role.MAIN_TRAINER, Role.TRAINER] }
+              : { in: [Role.MAIN_TRAINER, Role.TRAINER] },
+            ...(isTrainer ? { tracks: { some: { trackId: { in: req.user!.trackIds } } } } : {}),
+            OR: buildPrismaFieldSearchOr<Prisma.UserWhereInput>(parsed, (term) => [
+              { id: { contains: term, mode: 'insensitive' } },
+              { name: { contains: term, mode: 'insensitive' } },
+              { email: { contains: term, mode: 'insensitive' } },
+              { designation: { contains: term, mode: 'insensitive' } },
+              { tracks: { some: { track: { name: { contains: term, mode: 'insensitive' } } } } },
+            ]),
+          },
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            role: true,
+            designation: true,
+            status: true,
+            profile: { select: { photoUrl: true } },
+            tracks: { select: { track: { select: { name: true } } } },
+          },
+          take: 40,
+        })
+        : Promise.resolve([]),
+      want('students')
+        ? prisma.user.findMany({
+          where: {
+            deletedAt: null,
+            role: Role.STUDENT,
+            ...(isTrainer
+              ? { studentProfile: { is: { trackId: { in: req.user!.trackIds } } } }
+              : {}),
+            ...(parsed.tokens.length >= 2
+              ? {
+                AND: buildPrismaTokenIntersectionAnd<Prisma.UserWhereInput>(parsed, (term) => [
+                  { id: { contains: term, mode: 'insensitive' } },
+                  { name: { contains: term, mode: 'insensitive' } },
+                  { email: { contains: term, mode: 'insensitive' } },
+                  { studentProfile: { is: { college: { contains: term, mode: 'insensitive' } } } },
+                  { studentProfile: { is: { phone: { contains: term, mode: 'insensitive' } } } },
+                  {
+                    studentProfile: {
+                      is: { batch: { name: { contains: term, mode: 'insensitive' } } },
+                    },
+                  },
+                  {
+                    studentProfile: {
+                      is: { track: { name: { contains: term, mode: 'insensitive' } } },
+                    },
+                  },
+                ]),
+              }
+              : {
+                OR: [
+                  ...buildPrismaFieldSearchOr<Prisma.UserWhereInput>(parsed, (term) => [
+                    { id: { contains: term, mode: 'insensitive' } },
+                    { name: { contains: term, mode: 'insensitive' } },
+                    { email: { contains: term, mode: 'insensitive' } },
+                  ]),
+                  ...parsed.tokens.flatMap((tok): Prisma.UserWhereInput[] => [
+                    { studentProfile: { is: { college: { contains: tok, mode: 'insensitive' } } } },
+                    { studentProfile: { is: { phone: { contains: tok, mode: 'insensitive' } } } },
+                    {
+                      studentProfile: {
+                        is: { batch: { name: { contains: tok, mode: 'insensitive' } } },
+                      },
+                    },
+                    {
+                      studentProfile: {
+                        is: { track: { name: { contains: tok, mode: 'insensitive' } } },
+                      },
+                    },
+                  ]),
+                ],
+              }),
+          },
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            studentProfile: {
+              select: {
+                college: true,
+                phone: true,
+                batch: { select: { name: true } },
+                track: { select: { name: true } },
+              },
             },
           },
-        },
-        take: 5,
-      }),
-      prisma.batch.findMany({
-        where: {
-          course: trackFilter,
-          OR: [
-            { name: { contains: q, mode: 'insensitive' } },
-            { course: { title: { contains: q, mode: 'insensitive' } } },
-            { trainer: { name: { contains: q, mode: 'insensitive' } } },
-          ],
-        },
-        select: {
-          id: true,
-          name: true,
-          course: { select: { shortName: true } },
-          trainer: { select: { name: true, role: true, designation: true, deletedAt: true } },
-        },
-        take: 5,
-      }),
-      prisma.session.findMany({
-        where: {
-          batch: { course: trackFilter },
-          ...(role === Role.TRAINER ? { trainerId: req.user!.id } : {}),
-          OR: [
-            { batch: { name: { contains: q, mode: 'insensitive' } } },
-            { topic: { title: { contains: q, mode: 'insensitive' } } },
-            { trainer: { name: { contains: q, mode: 'insensitive' } } },
-          ],
-        },
-        select: {
-          id: true,
-          date: true,
-          studentsPresent: true,
-          trainer: { select: { name: true, role: true, designation: true, deletedAt: true } },
-          batch: { select: { id: true, name: true } },
-          topic: { select: { title: true } },
-        },
-        take: 5,
-        orderBy: { date: 'desc' },
-      }),
-      prisma.topic.findMany({
-        where: {
-          module: { course: trackFilter },
-          OR: [
-            { title: { contains: q, mode: 'insensitive' } },
-            { module: { title: { contains: q, mode: 'insensitive' } } },
-            { module: { course: { title: { contains: q, mode: 'insensitive' } } } },
-          ],
-        },
-        select: {
-          id: true,
-          title: true,
-          durationMinutes: true,
-          module: {
-            select: {
-              title: true,
-              course: { select: { id: true, title: true, shortName: true } },
+          take: 50,
+        })
+        : Promise.resolve([]),
+      want('batches')
+        ? prisma.batch.findMany({
+          where: {
+            course: trackFilter,
+            OR: buildPrismaFieldSearchOr<Prisma.BatchWhereInput>(parsed, (term) => [
+              { id: { contains: term, mode: 'insensitive' } },
+              { name: { contains: term, mode: 'insensitive' } },
+              { course: { title: { contains: term, mode: 'insensitive' } } },
+              { course: { shortName: { contains: term, mode: 'insensitive' } } },
+              { course: { track: { name: { contains: term, mode: 'insensitive' } } } },
+              { trainer: { name: { contains: term, mode: 'insensitive' } } },
+            ]),
+          },
+          select: {
+            id: true,
+            name: true,
+            course: {
+              select: { title: true, shortName: true, track: { select: { name: true } } },
+            },
+            trainer: { select: { name: true, role: true, designation: true, deletedAt: true } },
+          },
+          take: 40,
+        })
+        : Promise.resolve([]),
+      want('classes')
+        ? prisma.scheduledClass.findMany({
+          where: {
+            batch: { course: trackFilter },
+            OR: buildPrismaFieldSearchOr<Prisma.ScheduledClassWhereInput>(parsed, (term) => [
+              { batch: { name: { contains: term, mode: 'insensitive' } } },
+              { batch: { course: { title: { contains: term, mode: 'insensitive' } } } },
+              { batch: { course: { shortName: { contains: term, mode: 'insensitive' } } } },
+              { batch: { trainer: { name: { contains: term, mode: 'insensitive' } } } },
+              { topic: { title: { contains: term, mode: 'insensitive' } } },
+              { cancelReason: { contains: term, mode: 'insensitive' } },
+            ]),
+          },
+          select: {
+            id: true,
+            startAt: true,
+            endAt: true,
+            status: true,
+            cancelReason: true,
+            batch: {
+              select: {
+                id: true,
+                name: true,
+                course: { select: { title: true, shortName: true } },
+                trainer: { select: { name: true, role: true, designation: true, deletedAt: true } },
+              },
+            },
+            topic: { select: { title: true } },
+          },
+          orderBy: { startAt: 'desc' },
+          take: 40,
+        })
+        : Promise.resolve([]),
+      want('sessions')
+        ? prisma.session.findMany({
+          where: {
+            batch: { course: trackFilter },
+            ...(role === Role.TRAINER ? { trainerId: req.user!.id } : {}),
+            OR: buildPrismaFieldSearchOr<Prisma.SessionWhereInput>(parsed, (term) => [
+              { batch: { name: { contains: term, mode: 'insensitive' } } },
+              { batch: { course: { title: { contains: term, mode: 'insensitive' } } } },
+              { topic: { title: { contains: term, mode: 'insensitive' } } },
+              { trainer: { name: { contains: term, mode: 'insensitive' } } },
+              { notes: { contains: term, mode: 'insensitive' } },
+            ]),
+          },
+          select: {
+            id: true,
+            date: true,
+            studentsPresent: true,
+            notes: true,
+            trainer: { select: { name: true, role: true, designation: true, deletedAt: true } },
+            batch: { select: { id: true, name: true, course: { select: { title: true } } } },
+            topic: { select: { title: true } },
+          },
+          take: 40,
+          orderBy: { date: 'desc' },
+        })
+        : Promise.resolve([]),
+      want('topics')
+        ? prisma.topic.findMany({
+          where: {
+            module: { course: trackFilter },
+            OR: buildPrismaFieldSearchOr<Prisma.TopicWhereInput>(parsed, (term) => [
+              { title: { contains: term, mode: 'insensitive' } },
+              { module: { title: { contains: term, mode: 'insensitive' } } },
+              { module: { course: { title: { contains: term, mode: 'insensitive' } } } },
+              { module: { course: { shortName: { contains: term, mode: 'insensitive' } } } },
+            ]),
+          },
+          select: {
+            id: true,
+            title: true,
+            durationMinutes: true,
+            module: {
+              select: {
+                title: true,
+                course: { select: { id: true, title: true, shortName: true } },
+              },
             },
           },
-        },
-        take: 5,
-      }),
+          take: 40,
+        })
+        : Promise.resolve([]),
+      want('notices')
+        ? prisma.notice.findMany({
+          where: {
+            deletedAt: null,
+            AND: [
+              ...(noticeAccessOr.length > 0 ? [{ OR: noticeAccessOr }] : []),
+              {
+                OR: buildPrismaFieldSearchOr<Prisma.NoticeWhereInput>(parsed, (term) => [
+                  { title: { contains: term, mode: 'insensitive' } },
+                  { message: { contains: term, mode: 'insensitive' } },
+                  { track: { name: { contains: term, mode: 'insensitive' } } },
+                  { batch: { name: { contains: term, mode: 'insensitive' } } },
+                  { createdBy: { name: { contains: term, mode: 'insensitive' } } },
+                ]),
+              },
+            ],
+          },
+          select: {
+            id: true,
+            title: true,
+            message: true,
+            priority: true,
+            createdAt: true,
+            track: { select: { name: true } },
+            batch: { select: { name: true } },
+            createdBy: { select: { name: true, role: true, designation: true, deletedAt: true } },
+          },
+          take: 30,
+        })
+        : Promise.resolve([]),
+      want('materials')
+        ? prisma.studyMaterial.findMany({
+          where: {
+            deletedAt: null,
+            ...(isTrainer ? { trackId: { in: req.user!.trackIds } } : {}),
+            OR: buildPrismaFieldSearchOr<Prisma.StudyMaterialWhereInput>(parsed, (term) => [
+              { title: { contains: term, mode: 'insensitive' } },
+              { description: { contains: term, mode: 'insensitive' } },
+              { originalName: { contains: term, mode: 'insensitive' } },
+              { track: { name: { contains: term, mode: 'insensitive' } } },
+              { batch: { name: { contains: term, mode: 'insensitive' } } },
+            ]),
+          },
+          select: {
+            id: true,
+            title: true,
+            description: true,
+            kind: true,
+            originalName: true,
+            createdAt: true,
+            track: { select: { name: true } },
+            batch: { select: { name: true } },
+          },
+          take: 30,
+        })
+        : Promise.resolve([]),
     ]);
 
+    const rankedTrainers = applySlice(trainerRows, (t) => [
+      { value: t.name, weight: 3 },
+      { value: t.email, weight: 2.5 },
+      { value: t.id, weight: 2.5 },
+      { value: t.designation, weight: 1.5 },
+      { value: t.tracks.map((ut) => ut.track.name).join(' '), weight: 1.2 },
+    ]);
+    const rankedStudents = applySlice(studentRows, (s) => [
+      { value: s.name, weight: 3 },
+      { value: s.email, weight: 2.5 },
+      { value: s.id, weight: 2.5 },
+      { value: s.studentProfile?.batch?.name, weight: 1.8 },
+      { value: s.studentProfile?.track?.name, weight: 1.5 },
+      { value: s.studentProfile?.college, weight: 1.2 },
+      { value: s.studentProfile?.phone, weight: 1.5 },
+    ]);
+    const rankedBatches = applySlice(batchRows, (b) => [
+      { value: b.name, weight: 3 },
+      { value: b.id, weight: 2.5 },
+      { value: b.course.title, weight: 2.2 },
+      { value: b.course.shortName, weight: 2 },
+      { value: b.course.track.name, weight: 1.5 },
+      { value: b.trainer?.name, weight: 1.5 },
+    ]);
+    const rankedClasses = applySlice(classRows, (c) => [
+      { value: c.topic?.title, weight: 3 },
+      { value: c.batch.name, weight: 2.5 },
+      { value: c.batch.course.title, weight: 2 },
+      { value: c.batch.course.shortName, weight: 1.8 },
+      { value: c.batch.trainer?.name, weight: 1.6 },
+      { value: c.status, weight: 1.2 },
+      { value: c.cancelReason, weight: 1 },
+    ]);
+    const rankedSessions = applySlice(sessionRows, (s) => [
+      { value: s.topic.title, weight: 3 },
+      { value: s.batch.name, weight: 2.5 },
+      { value: s.batch.course.title, weight: 2 },
+      { value: s.trainer.name, weight: 1.8 },
+      { value: s.notes, weight: 1 },
+    ]);
+    const rankedTopics = applySlice(topicRows, (t) => [
+      { value: t.title, weight: 3 },
+      { value: t.module.title, weight: 2 },
+      { value: t.module.course.title, weight: 2 },
+      { value: t.module.course.shortName, weight: 1.5 },
+    ]);
+    const rankedNotices = applySlice(noticeRows, (n) => [
+      { value: n.title, weight: 3 },
+      { value: n.message, weight: 1.5 },
+      { value: n.batch?.name, weight: 1.2 },
+      { value: n.track?.name, weight: 1.2 },
+      { value: n.createdBy.name, weight: 1.2 },
+    ]);
+    const rankedMaterials = applySlice(materialRows, (m) => [
+      { value: m.title, weight: 3 },
+      { value: m.description, weight: 1.5 },
+      { value: m.originalName, weight: 1.5 },
+      { value: m.batch?.name, weight: 1.2 },
+      { value: m.track?.name, weight: 1.2 },
+    ]);
+
+    const totalCount =
+      rankedTrainers.length +
+      rankedStudents.length +
+      rankedBatches.length +
+      rankedClasses.length +
+      rankedSessions.length +
+      rankedTopics.length +
+      rankedNotices.length +
+      rankedMaterials.length;
+
     return res.json({
-      trainers: trainers.map((t) => ({
+      trainers: rankedTrainers.map(({ item: t, score, matchedTerms }) => ({
         id: t.id,
         name: t.name,
         displayName: formatPersonLabel(t),
@@ -850,21 +1352,41 @@ router.get('/search', async (req, res, next) => {
         role: t.role,
         status: t.status,
         photoUrl: t.profile?.photoUrl ?? null,
+        score,
+        matchedTerms,
       })),
-      students: students.map((s) => ({
+      students: rankedStudents.map(({ item: s, score, matchedTerms }) => ({
         id: s.id,
         name: s.name,
+        email: s.email,
         displayName: formatPersonLabel({ ...s, role: Role.STUDENT, designation: 'Student' }),
         batchName: s.studentProfile?.batch?.name ?? 'Unassigned',
         trackName: s.studentProfile?.track?.name ?? '',
+        score,
+        matchedTerms,
       })),
-      batches: batches.map((b) => ({
+      batches: rankedBatches.map(({ item: b, score, matchedTerms }) => ({
         id: b.id,
         name: b.name,
+        courseTitle: b.course.title,
         courseShortName: b.course.shortName,
         trainerName: b.trainer ? formatPersonLabel(b.trainer) : 'Unassigned',
+        score,
+        matchedTerms,
       })),
-      sessions: sessions.map((s) => ({
+      classes: rankedClasses.map(({ item: c, score, matchedTerms }) => ({
+        id: c.id,
+        batchId: c.batch.id,
+        batchName: c.batch.name,
+        courseShortName: c.batch.course.shortName,
+        topicTitle: c.topic?.title || 'Scheduled Session',
+        dateIst: formatIst(c.startAt, 'dd MMM yyyy'),
+        timeRangeIst: `${formatIst(c.startAt, 'h:mm a')} – ${formatIst(c.endAt, 'h:mm a')}`,
+        status: c.status,
+        score,
+        matchedTerms,
+      })),
+      sessions: rankedSessions.map(({ item: s, score, matchedTerms }) => ({
         id: s.id,
         batchId: s.batch.id,
         trainerName: formatPersonLabel(s.trainer),
@@ -872,15 +1394,41 @@ router.get('/search', async (req, res, next) => {
         topicTitle: s.topic.title,
         studentsPresent: s.studentsPresent,
         dateIst: formatIst(s.date, 'dd MMM yyyy'),
+        score,
+        matchedTerms,
       })),
-      topics: topics.map((t) => ({
+      topics: rankedTopics.map(({ item: t, score, matchedTerms }) => ({
         id: t.id,
         title: t.title,
         durationMinutes: t.durationMinutes,
         moduleTitle: t.module.title,
         courseId: t.module.course.id,
         courseShortName: t.module.course.shortName,
+        score,
+        matchedTerms,
       })),
+      notices: rankedNotices.map(({ item: n, score, matchedTerms }) => ({
+        id: n.id,
+        title: n.title,
+        priority: n.priority,
+        createdAtIst: formatIst(n.createdAt, 'dd MMM yyyy, h:mm a'),
+        score,
+        matchedTerms,
+      })),
+      materials: rankedMaterials.map(({ item: m, score, matchedTerms }) => ({
+        id: m.id,
+        title: m.title,
+        kind: m.kind,
+        createdAtIst: formatIst(m.createdAt, 'dd MMM yyyy'),
+        score,
+        matchedTerms,
+      })),
+      meta: {
+        normalizedQuery: parsed.normalized,
+        tokens: parsed.tokens,
+        totalCount,
+        type: typeFilter,
+      },
     });
   } catch (err) {
     next(err);

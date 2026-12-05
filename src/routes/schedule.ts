@@ -15,6 +15,11 @@ import { formatPersonLabel } from '../utils/userHelpers.js';
 import { formatIst, normalizeToIstDayUtc, resolveIstScheduleWindow } from '../utils/time.js';
 import { assertCanAccessBatch, isTrainerRole, resolveAllowedTrackFilter } from '../services/access.js';
 import {
+  buildPrismaFieldSearchOr,
+  parseSearchQuery,
+  rankSearchResults,
+} from '../services/smartSearch.js';
+import {
   acquireClassSlotLocks,
   buildClassIcs,
   findScheduleOverlap,
@@ -109,6 +114,10 @@ router.get('/', async (req, res, next) => {
     const batchId = typeof req.query.batchId === 'string' ? req.query.batchId : undefined;
     const fromStr = typeof req.query.from === 'string' ? req.query.from : undefined;
     const toStr = typeof req.query.to === 'string' ? req.query.to : undefined;
+    const statusFilter =
+      typeof req.query.status === 'string' ? req.query.status.toUpperCase() : 'ALL';
+    const searchRaw = typeof req.query.search === 'string' ? req.query.search : '';
+    const parsedSearch = parseSearchQuery(searchRaw);
 
     const where: Prisma.ScheduledClassWhereInput = {};
     if (req.user!.role === Role.STUDENT) {
@@ -123,6 +132,27 @@ router.get('/', async (req, res, next) => {
       }
       if (batchId && batchId !== 'all') {
         where.batchId = batchId;
+      }
+    }
+
+    if (
+      statusFilter !== 'ALL' &&
+      Object.values(ScheduledClassStatus).includes(statusFilter as ScheduledClassStatus)
+    ) {
+      where.status = statusFilter as ScheduledClassStatus;
+    }
+
+    if (parsedSearch.hasQuery) {
+      const searchOr = buildPrismaFieldSearchOr<Prisma.ScheduledClassWhereInput>(parsedSearch, (term) => [
+        { batch: { name: { contains: term, mode: 'insensitive' } } },
+        { batch: { course: { title: { contains: term, mode: 'insensitive' } } } },
+        { batch: { course: { shortName: { contains: term, mode: 'insensitive' } } } },
+        { batch: { trainer: { name: { contains: term, mode: 'insensitive' } } } },
+        { topic: { title: { contains: term, mode: 'insensitive' } } },
+        { cancelReason: { contains: term, mode: 'insensitive' } },
+      ]);
+      if (searchOr.length > 0) {
+        where.OR = searchOr;
       }
     }
 
@@ -143,15 +173,30 @@ router.get('/', async (req, res, next) => {
     const portalSetting = await prisma.portalSetting.findUnique({ where: { id: 'singleton' } });
     const allowStudentLink = Boolean(portalSetting?.studentsCanSeeJoinLink);
 
-    return res.json({
-      classes: classes.map((c) => {
-        const s = serializeClass(c);
-        if (req.user!.role === Role.STUDENT && !allowStudentLink) {
-          s.classLink = null;
-        }
-        return s;
-      }),
+    const serialized = classes.map((c) => {
+      const s = serializeClass(c);
+      if (req.user!.role === Role.STUDENT && !allowStudentLink) {
+        s.classLink = null;
+      }
+      return s;
     });
+
+    if (parsedSearch.hasQuery) {
+      const ranked = rankSearchResults(serialized, parsedSearch, (s) => [
+        { value: s.topicTitle, weight: 3 },
+        { value: s.batchName, weight: 2.5 },
+        { value: s.courseTitle, weight: 2 },
+        { value: s.courseShortName, weight: 1.8 },
+        { value: s.trainerName, weight: 1.6 },
+        { value: s.status, weight: 1.2 },
+        { value: s.cancelReason, weight: 1 },
+      ]);
+      return res.json({
+        classes: ranked.map((r) => ({ ...r.item, matchedTerms: r.matchedTerms })),
+      });
+    }
+
+    return res.json({ classes: serialized });
   } catch (err) {
     next(err);
   }

@@ -11,6 +11,13 @@ import {
 } from '../src/services/access.js';
 import { resolveIstScheduleWindow } from '../src/utils/time.js';
 import { formatPersonLabel } from '../src/utils/userHelpers.js';
+import {
+  boundedLevenshtein,
+  buildSqlCandidateTerms,
+  parseSearchQuery,
+  rankSearchResults,
+} from '../src/services/smartSearch.js';
+import { formatNoticeTimestamps } from '../src/routes/notices.js';
 
 function makeUser(overrides: Partial<RequestUser>): RequestUser {
   return {
@@ -85,4 +92,73 @@ test('Person label & notification badge helpers match UI contract', () => {
   assert.equal(formatUnreadBadge(1), '1');
   assert.equal(formatUnreadBadge(99), '99');
   assert.equal(formatUnreadBadge(105), '99+');
+});
+
+test('Smart Search: handles extra spaces, case, multi-keyword ranking, synonyms, and typos', () => {
+  const parsed = parseSearchQuery('   pYtHoN    batch   ');
+  assert.equal(parsed.normalized, 'python batch');
+  assert.deepEqual(parsed.tokens, ['python', 'batch']);
+
+  const records = [
+    { id: '1', name: 'Batch A', course: 'Full Stack Java', email: 'java@academy.com' },
+    { id: '2', name: 'Batch B', course: 'Python with AI', email: 'python@academy.com' },
+    { id: '3', name: 'Priyanka Sharma', course: 'Data Science', email: 'priyanka@academy.com' },
+  ];
+
+  // Multi-word ranking prioritizes record matching BOTH keywords over record matching one keyword
+  const multiRanked = rankSearchResults(records, parsed, (r) => [
+    { value: r.name, weight: 3 },
+    { value: r.course, weight: 2.2 },
+    { value: r.email, weight: 2 },
+  ]);
+  assert.equal(multiRanked[0].item.id, '2');
+  assert.ok(multiRanked[0].score > multiRanked[1].score);
+
+  // Synonym expansion ("ml" matches "Python with AI", "py" matches "Python")
+  const synParsed = parseSearchQuery('ml py');
+  const synRanked = rankSearchResults(records, synParsed, (r) => [
+    { value: r.name, weight: 3 },
+    { value: r.course, weight: 2.2 },
+  ]);
+  assert.equal(synRanked[0].item.id, '2');
+  assert.ok(synRanked[0].matchedTerms.includes('python') || synRanked[0].matchedTerms.includes('ai'));
+
+  // Typo tolerance ("priynka" -> "Priyanka", "pyhton" -> "Python")
+  assert.equal(boundedLevenshtein('pyhton', 'python', 1), 1);
+  assert.ok(buildSqlCandidateTerms('pyhton').includes('python'));
+
+  const typoParsed = parseSearchQuery('priynka');
+  const typoRanked = rankSearchResults(records, typoParsed, (r) => [
+    { value: r.name, weight: 3 },
+    { value: r.email, weight: 2 },
+  ]);
+  assert.equal(typoRanked.length, 1);
+  assert.equal(typoRanked[0].item.id, '3');
+
+  // Non-matching query returns zero results
+  const noneRanked = rankSearchResults(records, parseSearchQuery('xyznonexistentterm999'), (r) => [
+    { value: r.name, weight: 3 },
+  ]);
+  assert.equal(noneRanked.length, 0);
+});
+
+test('Notice timestamps: preserves createdAt, sets Last Updated only when edited, computes isNew', () => {
+  const createdAt = new Date('2026-12-05T07:15:00.000Z'); // 12:45 PM IST
+  const fresh = formatNoticeTimestamps(createdAt, null);
+  assert.equal(fresh.createdDateIst, '05 December 2026');
+  assert.equal(fresh.createdTimeIst, '12:45 PM');
+  assert.equal(fresh.isEdited, false);
+  assert.equal(fresh.editedAt, null);
+
+  const editedAt = new Date('2026-12-05T08:30:00.000Z'); // 2:00 PM IST
+  const updated = formatNoticeTimestamps(createdAt, editedAt);
+  assert.equal(updated.createdAt.toISOString(), createdAt.toISOString());
+  assert.equal(updated.createdTimeIst, '12:45 PM');
+  assert.equal(updated.isEdited, true);
+  assert.equal(updated.editedDateIst, '05 December 2026');
+  assert.equal(updated.editedTimeIst, '2:00 PM');
+
+  const oldDate = new Date(Date.now() - 72 * 60 * 60 * 1000);
+  const oldNotice = formatNoticeTimestamps(oldDate, null);
+  assert.equal(oldNotice.isNew, false);
 });

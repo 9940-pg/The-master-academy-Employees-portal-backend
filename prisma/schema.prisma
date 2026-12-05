@@ -155,6 +155,8 @@ model User {
   @@index([role, deletedAt])
   @@index([deletedAt])
   @@index([isDemo])
+  @@index([name])
+  @@index([designation])
 }
 
 model UserTrack {
@@ -208,6 +210,8 @@ model StudentProfile {
 
   @@index([trackId])
   @@index([batchId])
+  @@index([college])
+  @@index([phone])
 }
 
 model Course {
@@ -226,6 +230,7 @@ model Course {
   batches Batch[]
 
   @@index([trackId])
+  @@index([shortName])
 }
 
 model Module {
@@ -255,6 +260,7 @@ model Topic {
   batchProgress    BatchTopicProgress[]
 
   @@index([moduleId, order])
+  @@index([title])
 }
 
 model Batch {
@@ -286,6 +292,7 @@ model Batch {
   @@index([trainerId])
   @@index([courseId])
   @@index([status])
+  @@index([name])
 }
 
 model BatchTrainerHistory {
@@ -415,6 +422,7 @@ model Notice {
   createdById    String
   deletedAt      DateTime?
   isDemo         Boolean        @default(false)
+  editedAt       DateTime?
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @updatedAt
 
@@ -425,6 +433,8 @@ model Notice {
   @@index([audience, trackId, batchId])
   @@index([pinned, createdAt])
   @@index([deletedAt])
+  @@index([title])
+  @@index([createdAt])
 }
 
 model StudyMaterial {
@@ -451,6 +461,7 @@ model StudyMaterial {
 
   @@index([trackId, batchId, createdAt])
   @@index([deletedAt])
+  @@index([title])
 }
 
 model Notification {

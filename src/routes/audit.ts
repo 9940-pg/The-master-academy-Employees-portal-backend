@@ -4,6 +4,7 @@ import { prisma } from '../lib/prisma.js';
 import { authenticate, requireRoles } from '../middleware/auth.js';
 import { formatIst } from '../utils/time.js';
 import { formatPersonLabel } from '../utils/userHelpers.js';
+import { buildPrismaFieldSearchOr, parseSearchQuery } from '../services/smartSearch.js';
 
 const router = Router();
 router.use(authenticate, requireRoles(Role.ADMIN, Role.EMPLOYEE));
@@ -21,13 +22,18 @@ router.get('/', async (req, res, next) => {
     if (action && action !== 'all') where.action = action;
     if (entity && entity !== 'all') where.entity = entity;
     if (userId && userId !== 'all') where.userId = userId;
-    if (search) {
-      where.OR = [
-        { action: { contains: search, mode: 'insensitive' } },
-        { entity: { contains: search, mode: 'insensitive' } },
-        { user: { name: { contains: search, mode: 'insensitive' } } },
-        { user: { email: { contains: search, mode: 'insensitive' } } },
-      ];
+    const parsedSearch = parseSearchQuery(search);
+    if (parsedSearch.hasQuery) {
+      const searchOr = buildPrismaFieldSearchOr<Prisma.AuditLogWhereInput>(parsedSearch, (term) => [
+        { action: { contains: term, mode: 'insensitive' } },
+        { entity: { contains: term, mode: 'insensitive' } },
+        { entityId: { contains: term, mode: 'insensitive' } },
+        { user: { name: { contains: term, mode: 'insensitive' } } },
+        { user: { email: { contains: term, mode: 'insensitive' } } },
+      ]);
+      if (searchOr.length > 0) {
+        where.OR = searchOr;
+      }
     }
 
     const [total, logs, users] = await Promise.all([

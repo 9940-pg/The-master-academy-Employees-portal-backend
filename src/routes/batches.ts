@@ -16,6 +16,11 @@ import {
 import { assertCanAccessBatch, assertCanAccessTrack, resolveAllowedTrackFilter } from '../services/access.js';
 import { notifyEvent } from '../services/notifications.js';
 import {
+  buildPrismaFieldSearchOr,
+  parseSearchQuery,
+  rankSearchResults,
+} from '../services/smartSearch.js';
+import {
   buildClassIcs,
   generateBatchScheduledClasses,
   getPortalSettings,
@@ -58,6 +63,11 @@ router.get('/', async (req, res, next) => {
   try {
     const requestedTrackId =
       typeof req.query.trackId === 'string' ? req.query.trackId : undefined;
+    const statusFilter =
+      typeof req.query.status === 'string' ? req.query.status.toUpperCase() : 'ALL';
+    const searchRaw = typeof req.query.search === 'string' ? req.query.search : '';
+    const parsedSearch = parseSearchQuery(searchRaw);
+
     const where: Prisma.BatchWhereInput = {};
 
     if (req.user!.role === Role.STUDENT) {
@@ -69,6 +79,24 @@ router.get('/', async (req, res, next) => {
       const allowedTracks = resolveAllowedTrackFilter(req.user!, requestedTrackId);
       if (allowedTracks) {
         where.course = { trackId: { in: allowedTracks } };
+      }
+    }
+
+    if (statusFilter !== 'ALL' && Object.values(BatchStatus).includes(statusFilter as BatchStatus)) {
+      where.status = statusFilter as BatchStatus;
+    }
+
+    if (parsedSearch.hasQuery) {
+      const searchOr = buildPrismaFieldSearchOr<Prisma.BatchWhereInput>(parsedSearch, (term) => [
+        { id: { contains: term, mode: 'insensitive' } },
+        { name: { contains: term, mode: 'insensitive' } },
+        { course: { title: { contains: term, mode: 'insensitive' } } },
+        { course: { shortName: { contains: term, mode: 'insensitive' } } },
+        { course: { track: { name: { contains: term, mode: 'insensitive' } } } },
+        { trainer: { name: { contains: term, mode: 'insensitive' } } },
+      ]);
+      if (searchOr.length > 0) {
+        where.OR = searchOr;
       }
     }
 
@@ -190,6 +218,20 @@ router.get('/', async (req, res, next) => {
         })),
       };
     });
+
+    if (parsedSearch.hasQuery) {
+      const ranked = rankSearchResults(formatted, parsedSearch, (b) => [
+        { value: b.name, weight: 3 },
+        { value: b.id, weight: 2.5 },
+        { value: b.courseTitle, weight: 2.2 },
+        { value: b.courseShortName, weight: 2 },
+        { value: b.trackName, weight: 1.5 },
+        { value: b.trainerName, weight: 1.5 },
+      ]);
+      return res.json({
+        batches: ranked.map((r) => ({ ...r.item, matchedTerms: r.matchedTerms })),
+      });
+    }
 
     return res.json({ batches: formatted });
   } catch (err) {
