@@ -179,7 +179,9 @@ router.get('/', async (req, res, next) => {
           : `${formatIst(startUtc || b.startDate, 'dd MMM')} · ${formatIst(schedWindow.startUtc, 'h:mm')}–${formatIst(schedWindow.endUtc, 'h:mm a')}`;
 
       const visibleLink =
-        req.user!.role === Role.STUDENT && !allowStudentLink ? null : b.classLink;
+        req.user!.role === Role.STUDENT && !allowStudentLink
+          ? null
+          : nextClass?.classLink || b.classLink;
 
       return {
         id: b.id,
@@ -351,6 +353,10 @@ router.get('/:id', async (req, res, next) => {
           startAt: sc.startAt.toISOString(),
           endAt: sc.endAt.toISOString(),
           status: sc.status,
+          classLink:
+            req.user!.role === Role.STUDENT && !allowStudentLink
+              ? null
+              : sc.classLink || batch.classLink || null,
           cancelReason: sc.cancelReason,
           cancelledAt: sc.cancelledAt,
           cancelledAtIst: sc.cancelledAt ? formatIst(sc.cancelledAt, 'dd MMM yyyy, h:mm a') : null,

@@ -207,8 +207,8 @@ router.get('/admin', requireRoles(Role.ADMIN, Role.EMPLOYEE), async (req, res, n
       trainerLabel: sc.batch.trainer ? formatPersonLabel(sc.batch.trainer) : 'Unassigned',
       trainerPhotoUrl: sc.batch.trainer?.profile?.photoUrl ?? null,
       provider: sc.batch.provider,
-      classLink: sc.batch.classLink,
-      hasLink: Boolean(sc.batch.classLink),
+      classLink: sc.classLink || sc.batch.classLink,
+      hasLink: Boolean(sc.classLink || sc.batch.classLink),
       studentsCount: sc.batch.studentsCount,
       status: sc.status,
       cancelReason: sc.cancelReason,
@@ -425,7 +425,7 @@ router.get(
           endTime: formatIst(endUtc, 'HH:mm'),
           topicTitle: scheduledToday?.topic?.title || nextTopic?.title || 'Course Session',
           provider: primaryBatch.provider,
-          classLink: primaryBatch.classLink,
+          classLink: scheduledToday?.classLink || primaryBatch.classLink,
           status: scheduledToday?.status || ScheduledClassStatus.SCHEDULED,
           cancelReason: scheduledToday?.cancelReason || null,
           cancelledAt: scheduledToday?.cancelledAt || null,
@@ -568,7 +568,7 @@ router.get('/student', requireRoles(Role.STUDENT), async (req, res, next) => {
           cancelledAt: nextSc.cancelledAt,
           cancelledAtIst: nextSc.cancelledAt ? formatIst(nextSc.cancelledAt, 'dd MMM yyyy, h:mm a') : null,
           cancelledByLabel: nextSc.cancelledBy ? formatPersonLabel(nextSc.cancelledBy) : null,
-          classLink: allowJoin ? sp.batch.classLink : null,
+          classLink: allowJoin ? nextSc.classLink || sp.batch.classLink : null,
           studentsCanSeeJoinLink: allowJoin,
         };
       }

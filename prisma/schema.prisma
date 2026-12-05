@@ -325,6 +325,7 @@ model ScheduledClass {
   id                String               @id @default(cuid())
   batchId           String
   topicId           String?
+  classLink         String?              @db.Text
   date              DateTime             // Normalized IST calendar day in UTC
   startAt           DateTime
   endAt             DateTime

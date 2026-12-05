@@ -86,7 +86,7 @@ export async function findScheduleOverlap(
     const orConditions: Prisma.ScheduledClassWhereInput[] = [];
     if (params.batchId) orConditions.push({ batchId: params.batchId });
     if (params.trainerId) orConditions.push({ batch: { trainerId: params.trainerId } });
-    if (cleanLink) orConditions.push({ batch: { classLink: cleanLink } });
+    if (cleanLink) orConditions.push({ classLink: cleanLink }, { batch: { classLink: cleanLink } });
 
     if (orConditions.length === 0) {
       return { conflict: null, nearestFreeSlots: [], allowParallelClasses: allowParallel };
@@ -147,7 +147,7 @@ export async function findScheduleOverlap(
     const orConds: Prisma.ScheduledClassWhereInput[] = [];
     if (params.batchId) orConds.push({ batchId: params.batchId });
     if (params.trainerId) orConds.push({ batch: { trainerId: params.trainerId } });
-    if (cleanLink) orConds.push({ batch: { classLink: cleanLink } });
+    if (cleanLink) orConds.push({ classLink: cleanLink }, { batch: { classLink: cleanLink } });
     if (orConds.length > 0) busyWhere.OR = orConds;
   }
 

@@ -32,12 +32,18 @@ import { sendClassChangedEmail } from '../utils/mailer.js';
 const router = Router();
 router.use(authenticate);
 
+const optionalClassLinkSchema = z.preprocess(
+  (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
+  z.string().trim().url('Enter a valid URL (e.g. https://...)').max(1000).nullable().optional(),
+);
+
 const createClassSchema = z.object({
   batchId: z.string().min(1, 'Batch is required'),
   topicId: z.string().optional().nullable(),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD format'),
   startTime: z.string().regex(/^\d{2}:\d{2}$/, 'Use HH:mm format'),
   endTime: z.string().regex(/^\d{2}:\d{2}$/, 'Use HH:mm format'),
+  classLink: optionalClassLinkSchema,
 });
 
 const rescheduleSchema = z.object({
@@ -45,6 +51,7 @@ const rescheduleSchema = z.object({
   startTime: z.string().regex(/^\d{2}:\d{2}$/, 'Use HH:mm format'),
   endTime: z.string().regex(/^\d{2}:\d{2}$/, 'Use HH:mm format'),
   reason: z.string().trim().max(500).optional(),
+  classLink: optionalClassLinkSchema,
 });
 
 const cancelSchema = z.object({
@@ -68,7 +75,7 @@ function serializeClass(sc: any) {
     trainerLabel: sc.batch.trainer ? formatPersonLabel(sc.batch.trainer) : 'Unassigned',
     trainerPhotoUrl: sc.batch.trainer?.profile?.photoUrl ?? null,
     provider: sc.batch.provider,
-    classLink: sc.batch.classLink,
+    classLink: sc.classLink || sc.batch.classLink || null,
     topicId: sc.topicId,
     topicTitle: sc.topic?.title || 'Curriculum Session',
     dateInput: formatIst(sc.startAt, 'yyyy-MM-dd'),
@@ -215,6 +222,10 @@ router.get(
       const batchId = typeof req.query.batchId === 'string' ? req.query.batchId : undefined;
       const excludeClassId =
         typeof req.query.excludeClassId === 'string' ? req.query.excludeClassId : undefined;
+      const customLink =
+        typeof req.query.classLink === 'string' && req.query.classLink.trim()
+          ? req.query.classLink.trim()
+          : undefined;
 
       if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || !/^\d{2}:\d{2}$/.test(startTime) || !/^\d{2}:\d{2}$/.test(endTime)) {
         return res.json({ available: true, conflict: null, nearestFreeSlots: [] });
@@ -222,14 +233,14 @@ router.get(
 
       const { startUtc, endUtc } = resolveIstScheduleWindow(dateStr, startTime, endTime);
       let trainerId: string | null | undefined;
-      let classLink: string | null | undefined;
+      let classLink: string | null | undefined = customLink;
       if (batchId) {
         const batch = await prisma.batch.findUnique({
           where: { id: batchId },
           select: { trainerId: true, classLink: true },
         });
         trainerId = batch?.trainerId;
-        classLink = batch?.classLink;
+        classLink = customLink || batch?.classLink;
       }
 
       const check = await findScheduleOverlap(prisma, {
@@ -260,7 +271,7 @@ router.post(
   validateBody(createClassSchema),
   async (req, res, next) => {
     try {
-      const { batchId, topicId, date, startTime, endTime } = req.body;
+      const { batchId, topicId, date, startTime, endTime, classLink } = req.body;
       const batch = await prisma.batch.findUnique({
         where: { id: batchId },
         include: { course: true },
@@ -268,6 +279,7 @@ router.post(
       if (!batch) throw new AppError(404, 'NOT_FOUND', 'Batch not found');
       assertCanAccessBatch(req.user!, batch);
 
+      const resolvedLink = classLink || batch.classLink;
       const { startUtc, endUtc } = resolveIstScheduleWindow(date, startTime, endTime);
       const dayUtc = normalizeToIstDayUtc(date);
 
@@ -278,7 +290,7 @@ router.post(
             endAt: endUtc,
             batchId: batch.id,
             trainerId: batch.trainerId,
-            classLink: batch.classLink,
+            classLink: resolvedLink,
           });
           if (check.conflict) {
             throw new AppError(409, 'SCHEDULE_CONFLICT', 'This time slot is already booked', {
@@ -291,6 +303,7 @@ router.post(
             data: {
               batchId: batch.id,
               topicId: topicId || null,
+              classLink: classLink || null,
               date: dayUtc,
               startAt: startUtc,
               endAt: endUtc,
@@ -314,7 +327,7 @@ router.post(
               action: 'SCHEDULE_CLASS',
               entity: 'ScheduledClass',
               entityId: row.id,
-              details: { batchId, date, startTime, endTime },
+              details: { batchId, date, startTime, endTime, classLink: classLink || null },
               isDemo: batch.isDemo,
             },
           });
@@ -326,7 +339,7 @@ router.post(
           endAt: endUtc,
           batchId: batch.id,
           trainerId: batch.trainerId,
-          classLink: batch.classLink,
+          classLink: resolvedLink,
         },
       );
 
@@ -493,7 +506,7 @@ router.patch(
   async (req, res, next) => {
     try {
       const id = String(req.params.id);
-      const { date, startTime, endTime, reason } = req.body;
+      const { date, startTime, endTime, reason, classLink } = req.body;
 
       const existing = await prisma.scheduledClass.findUnique({
         where: { id },
@@ -502,6 +515,8 @@ router.patch(
       if (!existing) throw new AppError(404, 'NOT_FOUND', 'Scheduled class not found');
       assertCanAccessBatch(req.user!, existing.batch);
 
+      const resolvedLink =
+        classLink !== undefined ? classLink || existing.batch.classLink : existing.classLink || existing.batch.classLink;
       const { startUtc, endUtc } = resolveIstScheduleWindow(date, startTime, endTime);
       const dayUtc = normalizeToIstDayUtc(date);
 
@@ -514,7 +529,7 @@ router.patch(
             endAt: endUtc,
             batchId: existing.batchId,
             trainerId: existing.batch.trainerId,
-            classLink: existing.batch.classLink,
+            classLink: resolvedLink,
             excludeClassId: id,
           });
           if (check.conflict) {
@@ -530,6 +545,7 @@ router.patch(
               date: dayUtc,
               startAt: startUtc,
               endAt: endUtc,
+              ...(classLink !== undefined ? { classLink } : {}),
               status: ScheduledClassStatus.SCHEDULED,
               cancelReason: null,
               cancelledById: null,
@@ -555,7 +571,14 @@ router.patch(
               action: 'RESCHEDULE_CLASS',
               entity: 'ScheduledClass',
               entityId: id,
-              details: { oldTimeIst, newDate: date, startTime, endTime, reason: reason || null },
+              details: {
+                oldTimeIst,
+                newDate: date,
+                startTime,
+                endTime,
+                reason: reason || null,
+                ...(classLink !== undefined ? { classLink } : {}),
+              },
               isDemo: existing.isDemo,
             },
           });
@@ -567,7 +590,7 @@ router.patch(
           endAt: endUtc,
           batchId: existing.batchId,
           trainerId: existing.batch.trainerId,
-          classLink: existing.batch.classLink,
+          classLink: resolvedLink,
           excludeClassId: id,
         },
       );
