@@ -112,6 +112,9 @@ router.get('/admin', requireRoles(Role.ADMIN, Role.EMPLOYEE), async (req, res, n
           batch: { status: 'ACTIVE', ...trackCourseFilter },
         },
         include: {
+          cancelledBy: {
+            select: { id: true, name: true, role: true, designation: true, deletedAt: true },
+          },
           batch: {
             include: {
               course: { select: { title: true, shortName: true, track: { select: { name: true } } } },
@@ -209,6 +212,9 @@ router.get('/admin', requireRoles(Role.ADMIN, Role.EMPLOYEE), async (req, res, n
       studentsCount: sc.batch.studentsCount,
       status: sc.status,
       cancelReason: sc.cancelReason,
+      cancelledAt: sc.cancelledAt,
+      cancelledAtIst: sc.cancelledAt ? formatIst(sc.cancelledAt, 'dd MMM yyyy, h:mm a') : null,
+      cancelledByLabel: sc.cancelledBy ? formatPersonLabel(sc.cancelledBy) : null,
       startTime: formatIst(sc.startAt, 'HH:mm'),
       endTime: formatIst(sc.endAt, 'HH:mm'),
       startsAtUtc: sc.startAt.toISOString(),
@@ -259,6 +265,9 @@ router.get('/admin', requireRoles(Role.ADMIN, Role.EMPLOYEE), async (req, res, n
           studentsCount: b.studentsCount,
           status: 'SCHEDULED' as ScheduledClassStatus,
           cancelReason: null,
+          cancelledAt: null,
+          cancelledAtIst: null,
+          cancelledByLabel: null,
           startTime: sTime,
           endTime: eTime,
           startsAtUtc: startUtc.toISOString(),
@@ -354,7 +363,12 @@ router.get(
             scheduledClasses: {
               where: { date: todayDateUtc },
               orderBy: { startAt: 'asc' },
-              include: { topic: true },
+              include: {
+                topic: true,
+                cancelledBy: {
+                  select: { id: true, name: true, role: true, designation: true, deletedAt: true },
+                },
+              },
             },
             topicProgress: true,
           },
@@ -414,6 +428,13 @@ router.get(
           classLink: primaryBatch.classLink,
           status: scheduledToday?.status || ScheduledClassStatus.SCHEDULED,
           cancelReason: scheduledToday?.cancelReason || null,
+          cancelledAt: scheduledToday?.cancelledAt || null,
+          cancelledAtIst: scheduledToday?.cancelledAt
+            ? formatIst(scheduledToday.cancelledAt, 'dd MMM yyyy, h:mm a')
+            : null,
+          cancelledByLabel: scheduledToday?.cancelledBy
+            ? formatPersonLabel(scheduledToday.cancelledBy)
+            : null,
           joinWindow,
         };
 
@@ -518,7 +539,12 @@ router.get('/student', requireRoles(Role.STUDENT), async (req, res, next) => {
           endAt: { gte: now },
         },
         orderBy: { startAt: 'asc' },
-        include: { topic: true },
+        include: {
+          topic: true,
+          cancelledBy: {
+            select: { id: true, name: true, role: true, designation: true, deletedAt: true },
+          },
+        },
       });
 
       if (nextSc) {
@@ -539,6 +565,9 @@ router.get('/student', requireRoles(Role.STUDENT), async (req, res, next) => {
           trainerPhotoUrl: sp.batch.trainer?.profile?.photoUrl ?? null,
           status: nextSc.status,
           cancelReason: nextSc.cancelReason,
+          cancelledAt: nextSc.cancelledAt,
+          cancelledAtIst: nextSc.cancelledAt ? formatIst(nextSc.cancelledAt, 'dd MMM yyyy, h:mm a') : null,
+          cancelledByLabel: nextSc.cancelledBy ? formatPersonLabel(nextSc.cancelledBy) : null,
           classLink: allowJoin ? sp.batch.classLink : null,
           studentsCanSeeJoinLink: allowJoin,
         };

@@ -352,6 +352,8 @@ router.get('/:id', async (req, res, next) => {
           endAt: sc.endAt.toISOString(),
           status: sc.status,
           cancelReason: sc.cancelReason,
+          cancelledAt: sc.cancelledAt,
+          cancelledAtIst: sc.cancelledAt ? formatIst(sc.cancelledAt, 'dd MMM yyyy, h:mm a') : null,
           cancelledByLabel: sc.cancelledBy ? formatPersonLabel(sc.cancelledBy) : null,
           topicTitle: sc.topic?.title || 'Curriculum Session',
         })),
