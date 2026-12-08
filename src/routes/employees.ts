@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { Router } from 'express';
+import bcrypt from 'bcrypt';
 import { NotificationType, Prisma, Role, ScheduledClassStatus, UserStatus } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma.js';
@@ -10,7 +11,11 @@ import { sendWelcomeSetPasswordEmail } from '../utils/mailer.js';
 import { notifyEvent } from '../services/notifications.js';
 import { computeProfileCompletion } from '../services/profileCompletion.js';
 import { formatIst, normalizeToIstDayUtc } from '../utils/time.js';
-import { formatPersonLabel, formatRoleLabel } from '../utils/userHelpers.js';
+import {
+  formatPersonLabel,
+  formatRoleLabel,
+  strongPasswordSchema,
+} from '../utils/userHelpers.js';
 import { isTrainerRole, resolveAllowedTrackFilter } from '../services/access.js';
 import {
   buildPrismaFieldSearchOr,
@@ -32,7 +37,11 @@ const createEmployeeSchema = z
       .email('Valid email is required')
       .transform((v) => v.toLowerCase()),
     role: z.enum([Role.ADMIN, Role.EMPLOYEE, Role.MAIN_TRAINER, Role.TRAINER]),
-    designation: z.string().trim().min(2, 'Designation is required').max(100),
+    designation: z.string().trim().max(100).optional().nullable(),
+    password: z.preprocess(
+      (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+      strongPasswordSchema.optional(),
+    ),
     trackIds: z.array(z.string().min(1)).optional().default([]),
     joiningDate: z.string().min(1, 'Joining date is required'),
     batchId: z.string().optional().nullable(),
@@ -271,6 +280,11 @@ router.get(
           roleLabel: designation,
           displayName: formatPersonLabel(user),
           status: user.status,
+          hasPassword: Boolean(user.passwordHash),
+          setPasswordLink:
+            req.user!.role === Role.ADMIN && !user.passwordHash && user.setPasswordToken
+              ? `/set-password?token=${user.setPasswordToken}`
+              : null,
           isDemo: user.isDemo,
           photoUrl: user.profile?.photoUrl ?? null,
           bio: user.profile?.bio ?? null,
@@ -302,8 +316,22 @@ router.post(
   validateBody(createEmployeeSchema),
   async (req, res, next) => {
     try {
-      const { name, email, role, designation, trackIds, joiningDate, batchId, bio, isDemo } =
-        req.body;
+      const {
+        name,
+        email,
+        role,
+        designation: rawDesignation,
+        password,
+        trackIds,
+        joiningDate,
+        batchId,
+        bio,
+        isDemo,
+      } = req.body;
+      const designation =
+        typeof rawDesignation === 'string' && rawDesignation.trim().length >= 2
+          ? rawDesignation.trim()
+          : formatRoleLabel(role);
 
       const existing = await prisma.user.findUnique({ where: { email } });
       if (existing) {
@@ -338,8 +366,10 @@ router.post(
         }
       }
 
-      const token = crypto.randomBytes(32).toString('hex');
-      const expires = new Date(Date.now() + 72 * 60 * 60 * 1000);
+      const hasInitialPassword = Boolean(password);
+      const initialPasswordHash = password ? await bcrypt.hash(password, 10) : null;
+      const token = hasInitialPassword ? null : crypto.randomBytes(32).toString('hex');
+      const expires = hasInitialPassword ? null : new Date(Date.now() + 72 * 60 * 60 * 1000);
       const parsedJoining = normalizeToIstDayUtc(joiningDate);
 
       const created = await prisma.$transaction(async (tx) => {
@@ -349,7 +379,8 @@ router.post(
             email,
             role,
             designation,
-            status: UserStatus.PENDING,
+            passwordHash: initialPasswordHash,
+            status: hasInitialPassword ? UserStatus.ACTIVE : UserStatus.PENDING,
             isDemo: Boolean(isDemo),
             setPasswordToken: token,
             setPasswordExpires: expires,
@@ -394,7 +425,14 @@ router.post(
             action: 'CREATE_EMPLOYEE',
             entity: 'User',
             entityId: user.id,
-            details: { role, designation, email, trackIds, batchId: batchId || null },
+            details: {
+              role,
+              designation,
+              email,
+              trackIds,
+              batchId: batchId || null,
+              hasInitialPassword,
+            },
             isDemo: Boolean(isDemo),
           },
         });
@@ -403,12 +441,14 @@ router.post(
       });
 
       const personLabel = formatPersonLabel(created);
-      await sendWelcomeSetPasswordEmail({
-        to: created.email,
-        name: created.name,
-        roleLabel: designation,
-        token,
-      });
+      if (token) {
+        await sendWelcomeSetPasswordEmail({
+          to: created.email,
+          name: created.name,
+          roleLabel: designation,
+          token,
+        });
+      }
 
       await notifyEvent({
         actorId: req.user!.id,
@@ -435,16 +475,66 @@ router.post(
           roleLabel: designation,
           displayName: personLabel,
           status: created.status,
+          hasPassword: hasInitialPassword,
           tracks: created.tracks.map((t) => ({ id: t.track.id, name: t.track.name })),
           isDemo: created.isDemo,
           joiningDate: created.profile?.joiningDate,
         },
-        emailPreview: {
-          to: created.email,
-          subject: `Welcome to The Master Academy, ${created.name.split(' ')[0]}`,
-          setPasswordLink: `/set-password?token=${token}`,
+        emailPreview: token
+          ? {
+              to: created.email,
+              subject: `Welcome to The Master Academy, ${created.name.split(' ')[0]}`,
+              setPasswordLink: `/set-password?token=${token}`,
+            }
+          : null,
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+// Admin: set or reset login password directly for an employee/admin/trainer
+router.post(
+  '/:id/set-password',
+  requireRoles(Role.ADMIN),
+  validateBody(z.object({ password: strongPasswordSchema })),
+  async (req, res, next) => {
+    try {
+      const id = String(req.params.id);
+      const { password } = req.body;
+
+      const target = await prisma.user.findUnique({ where: { id } });
+      if (!target || target.deletedAt || !STAFF_ROLES.includes(target.role)) {
+        throw new AppError(404, 'NOT_FOUND', 'Employee not found');
+      }
+
+      const passwordHash = await bcrypt.hash(password, 10);
+      const updated = await prisma.user.update({
+        where: { id },
+        data: {
+          passwordHash,
+          status: target.status === UserStatus.PENDING ? UserStatus.ACTIVE : target.status,
+          setPasswordToken: null,
+          setPasswordExpires: null,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+          tokenVersion: { increment: 1 },
         },
       });
+
+      await prisma.auditLog.create({
+        data: {
+          userId: req.user!.id,
+          action: 'SET_EMPLOYEE_PASSWORD',
+          entity: 'User',
+          entityId: id,
+          details: { email: updated.email },
+          isDemo: updated.isDemo,
+        },
+      });
+
+      return res.json({ ok: true, status: updated.status, hasPassword: true });
     } catch (err) {
       next(err);
     }
